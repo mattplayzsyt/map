@@ -43,7 +43,7 @@ local DEBUG = true
 ------------------------------------------------------------------------
 
 -- Controlled by the UI
-local scriptEnabled = true
+local scriptEnabled = false
 local uiRunning = true
 local use50 = false -- checkbox: false = 40 coins, true = 50 coins
 
