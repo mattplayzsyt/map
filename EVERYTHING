@@ -1,0 +1,1111 @@
+-- Role actions (Matcha)
+-- When the coin count reaches the trigger value, check your role and act:
+--   Innocent : teleport to the spot below
+--   Sheriff  : find the murderer (one player at a time), teleport behind them, shoot
+--   Murderer : teleport behind one player at a time, stab once, repeat until all are dead
+-- Role is detected from your tools: "Knife" = murderer, "Gun" = sheriff, neither = innocent.
+-- A small draggable window lets you enable/disable the script and pick 40 or 50 coins.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local LocalPlayer = Players.LocalPlayer
+local mouse = LocalPlayer:GetMouse()
+
+------------------------------------------------------------------------
+-- SETTINGS (change these)
+------------------------------------------------------------------------
+-- TESTING OVERRIDE: set this to any number (e.g. 5) to ignore the checkbox.
+-- Set it back to nil to let the checkbox decide (unchecked = 40, checked = 50).
+local COIN_OVERRIDE = nil
+
+-- Innocent teleport spot
+local TELEPORT_X = 111
+local TELEPORT_Y = -500
+local TELEPORT_Z = 9074
+local TELEPORT_DELAY = 2 -- seconds to wait before the innocent teleport
+local TELEPORT_ATTEMPTS = 3        -- how many times the innocent tries to teleport
+local TELEPORT_RETRY_WAIT = 1   -- seconds to wait before checking if it worked
+
+-- Hotbar keys used to equip the knife / gun (0x31 = "1", 0x32 = "2", ...)
+local KNIFE_KEY = 0x31
+local GUN_KEY = 0x31
+
+local STAB_DISTANCE = 2       -- studs behind the target when stabbing
+local SHOOT_DISTANCE = 8      -- studs from the murderer when shooting
+local STAB_WAIT = 0.4         -- seconds to wait after a stab before checking if they died
+local SHOT_WAIT = 0.6         -- seconds between shots
+local MAX_ATTEMPTS_PER_TARGET = 3  -- stabs per player before giving up on them
+local MAX_RUN_SECONDS = 60    -- hard stop for the murderer / sheriff routines
+local FIND_MURDERER_SECONDS = 20   -- how long the sheriff keeps looking for the knife
+
+local POLL_INTERVAL = 0.5
+local DEBUG = true
+------------------------------------------------------------------------
+
+-- Controlled by the UI
+local scriptEnabled = true
+local uiRunning = true
+local use50 = false -- checkbox: false = 40 coins, true = 50 coins
+
+-- The coin count that triggers everything (override wins over the checkbox)
+local function triggerValue()
+	if COIN_OVERRIDE then
+		return COIN_OVERRIDE
+	end
+	if use50 then
+		return 50
+	end
+	return 40
+end
+
+local COINS_PATH = {
+	"MainGUI", "Game", "CoinBags", "Container",
+	"Coin", "CurrencyFrame", "Icon", "Coins",
+}
+
+local function log(...)
+	if DEBUG then
+		print("[RoleActions]", ...)
+	end
+end
+
+local function safe(fn, default)
+	local ok, result = pcall(fn)
+	if ok then
+		return result
+	end
+	return default
+end
+
+------------------------------------------------------------------------
+-- Coin count
+------------------------------------------------------------------------
+local coinsLabel = nil
+
+local function findCoinsLabel()
+	local node = LocalPlayer:FindFirstChild("PlayerGui")
+	for _, name in ipairs(COINS_PATH) do
+		if not node then
+			return nil
+		end
+		node = node:FindFirstChild(name)
+	end
+	return node
+end
+
+local function readCoins()
+	if not coinsLabel or not coinsLabel.Parent then
+		coinsLabel = findCoinsLabel()
+	end
+	if not coinsLabel then
+		return nil
+	end
+	local cleaned = string.gsub(tostring(coinsLabel.Text), ",", "")
+	return tonumber(string.match(cleaned, "%d+%.?%d*"))
+end
+
+-- true while the script is enabled AND the count is still at/above the trigger (or unreadable)
+local function roundActive()
+	if not scriptEnabled then
+		return false
+	end
+	local value = readCoins()
+	return value == nil or value >= triggerValue()
+end
+
+------------------------------------------------------------------------
+-- Tools / role
+------------------------------------------------------------------------
+-- finds a Tool child with this exact (case-insensitive) name
+local function findTool(container, toolName)
+	if not container then
+		return nil
+	end
+	local children = safe(function() return container:GetChildren() end, {})
+	for _, child in ipairs(children) do
+		local isTool = safe(function() return child:IsA("Tool") end, false)
+		if isTool and string.lower(child.Name) == toolName then
+			return child
+		end
+	end
+	return nil
+end
+
+local function hasTool(plr, toolName)
+	return findTool(plr:FindFirstChild("Backpack"), toolName) ~= nil
+		or findTool(plr.Character, toolName) ~= nil
+end
+
+local function getMyRole()
+	if hasTool(LocalPlayer, "knife") then
+		return "murderer"
+	elseif hasTool(LocalPlayer, "gun") then
+		return "sheriff"
+	end
+	return "innocent"
+end
+
+------------------------------------------------------------------------
+-- Character helpers
+------------------------------------------------------------------------
+local function myRoot()
+	local character = LocalPlayer.Character
+	return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+-- returns hrp, humanoid if the player is alive, otherwise nil
+local function aliveInfo(plr)
+	local character = plr.Character
+	if not character then
+		return nil
+	end
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	local hum = character:FindFirstChildOfClass("Humanoid")
+	if not hrp or not hum then
+		return nil
+	end
+	local health = safe(function() return hum.Health end, 0)
+	if health <= 0 then
+		return nil
+	end
+	return hrp, hum
+end
+
+local function iAmAlive()
+	return aliveInfo(LocalPlayer) ~= nil
+end
+
+local function teleportTo(x, y, z)
+	local hrp = myRoot()
+	if not hrp then
+		return false
+	end
+	return safe(function()
+		hrp.CFrame = CFrame.new(x, y, z)
+		return true
+	end, false)
+end
+
+-- Stand `distance` studs behind the target, facing the same way they face
+local function teleportBehind(targetHrp, distance)
+	local hrp = myRoot()
+	if not hrp then
+		return false
+	end
+
+	local ok = pcall(function()
+		local cf = targetHrp.CFrame
+		local look = cf.LookVector
+		local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
+		hrp.CFrame = CFrame.new(
+			x - look.X * distance, y, z - look.Z * distance,
+			r00, r01, r02, r10, r11, r12, r20, r21, r22
+		)
+	end)
+	if ok then
+		return true
+	end
+
+	-- fallback if CFrame can't be read: just stand next to them
+	return safe(function()
+		local p = targetHrp.Position
+		hrp.CFrame = CFrame.new(p.X, p.Y, p.Z + distance)
+		return true
+	end, false)
+end
+
+------------------------------------------------------------------------
+-- Input
+------------------------------------------------------------------------
+local function pressKey(code)
+	if not isrbxactive() then
+		log("Roblox window not active - key skipped")
+		return false
+	end
+	keypress(code)
+	task.wait(0.05)
+	keyrelease(code)
+	return true
+end
+
+local function clickMouse()
+	if not isrbxactive() then
+		log("Roblox window not active - click skipped")
+		return false
+	end
+	mouse1click()
+	return true
+end
+
+-- Makes sure the named tool is held (pressing the hotbar key toggles, so only press if not held)
+local function equip(toolName, keycode)
+	for _ = 1, 3 do
+		if findTool(LocalPlayer.Character, toolName) then
+			return true
+		end
+		pressKey(keycode)
+		task.wait(0.3)
+	end
+	local held = findTool(LocalPlayer.Character, toolName) ~= nil
+	if not held then
+		log("could not equip " .. toolName .. " - check the hotbar key setting")
+	end
+	return held
+end
+
+------------------------------------------------------------------------
+-- Roles
+------------------------------------------------------------------------
+local function runInnocent()
+	log("INNOCENT: teleporting")
+	teleportTo(TELEPORT_X, TELEPORT_Y, TELEPORT_Z)
+end
+
+local function runMurderer()
+	log("MURDERER: stabbing players one at a time")
+	equip("knife", KNIFE_KEY)
+
+	local started = tick()
+	local attempts = {}
+
+	while tick() - started < MAX_RUN_SECONDS do
+		if not iAmAlive() then
+			log("I'm dead - stopping")
+			return
+		end
+		if not roundActive() then
+			log("round over or script disabled - stopping")
+			return
+		end
+
+		local worked = false
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if not scriptEnabled then
+				log("script disabled - stopping")
+				return
+			end
+			if plr ~= LocalPlayer and (attempts[plr.Name] or 0) < MAX_ATTEMPTS_PER_TARGET then
+				local thrp = aliveInfo(plr)
+				if thrp then
+					worked = true
+					attempts[plr.Name] = (attempts[plr.Name] or 0) + 1
+
+					teleportBehind(thrp, STAB_DISTANCE)
+					task.wait(0.1)
+					clickMouse() -- one stab
+					task.wait(STAB_WAIT)
+
+					if not aliveInfo(plr) then
+						log("killed " .. plr.Name)
+					end
+				end
+			end
+		end
+
+		if not worked then
+			log("no living targets left - done")
+			return
+		end
+	end
+	log("murderer routine timed out")
+end
+
+-- Checks ONE player at a time for a Knife, until found or time runs out
+local function findMurderer()
+	local started = tick()
+	while tick() - started < FIND_MURDERER_SECONDS do
+		if not scriptEnabled then
+			return nil
+		end
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer then
+				log("checking " .. plr.Name .. " for a Knife...")
+				if hasTool(plr, "knife") then
+					log("found murderer: " .. plr.Name)
+					return plr
+				end
+				task.wait(0.15)
+			end
+		end
+		task.wait(0.5)
+	end
+	return nil
+end
+
+local function runSheriff()
+	log("SHERIFF: looking for the murderer")
+	local murderer = findMurderer()
+	if not murderer then
+		log("could not find a player holding a Knife (it may be hidden until they attack)")
+		return
+	end
+
+	equip("gun", GUN_KEY)
+
+	local started = tick()
+	while tick() - started < MAX_RUN_SECONDS do
+		if not iAmAlive() then
+			log("I'm dead - stopping")
+			return
+		end
+		if not roundActive() then
+			log("round over or script disabled - stopping")
+			return
+		end
+
+		local mhrp = aliveInfo(murderer)
+		if not mhrp then
+			log("murderer is down - done")
+			return
+		end
+
+		-- 1) stand behind the murderer
+		teleportBehind(mhrp, SHOOT_DISTANCE)
+		task.wait(0.1)
+
+		-- 2) aim at them on screen
+		local pos, onScreen = WorldToScreen(mhrp.Position)
+
+		-- not on screen? stand back along the camera's line so they're in front of us
+		if not onScreen then
+			safe(function()
+				local look = workspace.CurrentCamera.CFrame.LookVector
+				local p = mhrp.Position
+				local hrp = myRoot()
+				hrp.CFrame = CFrame.new(p.X - look.X * SHOOT_DISTANCE, p.Y, p.Z - look.Z * SHOOT_DISTANCE)
+			end)
+			task.wait(0.1)
+			pos, onScreen = WorldToScreen(mhrp.Position)
+		end
+
+		-- 3) shoot
+		if onScreen then
+			mousemoveabs(math.floor(pos.X), math.floor(pos.Y))
+			task.wait(0.05)
+			clickMouse()
+			log("shot at " .. murderer.Name)
+		else
+			log("murderer not on screen - can't aim")
+		end
+
+		task.wait(SHOT_WAIT)
+	end
+	log("sheriff routine timed out")
+end
+
+local function runForRole()
+	local role = getMyRole()
+	log("trigger reached - role: " .. string.upper(role))
+	if role == "murderer" then
+		runMurderer()
+	elseif role == "sheriff" then
+		runSheriff()
+	else
+		runInnocent()
+	end
+end
+
+------------------------------------------------------------------------
+-- Single-instance token: only the newest copy keeps running
+------------------------------------------------------------------------
+local token = tick()
+pcall(function() _G.RoleActionsToken = token end)
+
+------------------------------------------------------------------------
+-- UI (Drawing API, immediate-mode)
+------------------------------------------------------------------------
+local UI = {}
+
+-- Drawing object pool: reuse objects every frame instead of creating new ones
+local pool, used, z = { Square = {}, Text = {} }, { Square = 0, Text = 0 }, 0
+
+local function get(kind)
+	used[kind] = used[kind] + 1
+	local o = pool[kind][used[kind]]
+	if not o then
+		o = Drawing.new(kind)
+		pool[kind][used[kind]] = o
+	end
+	z = z + 1
+	o.ZIndex = z
+	o.Visible = true
+	return o
+end
+
+local function rect(x, y, w, h, col)
+	local o = get("Square")
+	o.Position = Vector2.new(x, y)
+	o.Size = Vector2.new(w, h)
+	o.Color = col
+	o.Filled = true
+end
+
+local function text(str, x, y, col)
+	local o = get("Text")
+	o.Text = str
+	o.Position = Vector2.new(x, y)
+	o.Color = col
+	o.Size = 14
+	o.Outline = false
+	o.Center = false
+end
+
+local input = { x = 0, y = 0, down = false, pressed = false }
+local prevDown = false
+
+local function poll()
+	input.x, input.y = mouse.X, mouse.Y
+	local d = ismouse1pressed()
+	input.pressed = d and not prevDown
+	input.down = d
+	prevDown = d
+end
+
+local function hit(x, y, w, h)
+	return input.x >= x and input.x <= x + w and input.y >= y and input.y <= y + h
+end
+
+local C = {
+	bg     = Color3.fromRGB(24, 24, 28),
+	title  = Color3.fromRGB(40, 40, 48),
+	widget = Color3.fromRGB(52, 52, 62),
+	hover  = Color3.fromRGB(70, 70, 84),
+	on     = Color3.fromRGB(70, 140, 80),
+	off    = Color3.fromRGB(160, 70, 70),
+	accent = Color3.fromRGB(120, 190, 120),
+	text   = Color3.fromRGB(235, 235, 235),
+}
+
+C.panel = Color3.fromRGB(32, 32, 38)
+
+local cur = nil -- layout state of the window being drawn
+local active = nil -- id of the slider being dragged
+
+function UI.Frame(fn)
+	poll()
+	if not input.down then active = nil end
+	used.Square, used.Text, z = 0, 0, 0
+	fn()
+	for kind, list in pairs(pool) do
+		for i = used[kind] + 1, #list do
+			list[i].Visible = false
+		end
+	end
+end
+
+-- `state` persists between frames: { x, y, h }
+function UI.Window(state, title, w)
+	cur = { s = state, x = state.x, y = state.y + 32, w = w }
+	if input.pressed and hit(state.x, state.y, w, 24) then
+		state.dragX, state.dragY = input.x - state.x, input.y - state.y
+		state.dragging = true
+	end
+	if not input.down then state.dragging = false end
+	if state.dragging then
+		state.x, state.y = input.x - state.dragX, input.y - state.dragY
+	end
+	rect(state.x, state.y, w, state.h or 100, C.bg) -- height from last frame
+	rect(state.x, state.y, w, 24, C.title)
+	text(title, state.x + 8, state.y + 5, C.text)
+end
+
+function UI.EndWindow()
+	cur.s.h = cur.y - cur.s.y + 4
+end
+
+function UI.Label(str)
+	text(str, cur.x + 8, cur.y, C.text)
+	cur.y = cur.y + 20
+end
+
+-- optional `col` tints the button when it isn't hovered
+function UI.Button(label, col)
+	local x, y, w, h = cur.x + 8, cur.y, cur.w - 16, 22
+	local over = hit(x, y, w, h)
+	rect(x, y, w, h, over and C.hover or (col or C.widget))
+	text(label, x + 8, y + 4, C.text)
+	cur.y = cur.y + h + 6
+	return over and input.pressed
+end
+
+function UI.Checkbox(label, value)
+	local x, y = cur.x + 8, cur.y
+	if hit(x, y, cur.w - 16, 18) and input.pressed then
+		value = not value
+	end
+	rect(x, y, 18, 18, C.widget)
+	if value then
+		rect(x + 4, y + 4, 10, 10, C.accent)
+	end
+	text(label, x + 26, y + 2, C.text)
+	cur.y = cur.y + 24
+	return value
+end
+
+function UI.Slider(label, value, min, max)
+	local x, y, w, h = cur.x + 8, cur.y + 18, cur.w - 16, 14
+	if input.pressed and hit(x, y, w, h) then
+		active = label
+	end
+	if active == label then
+		local t = (input.x - x) / w
+		if t < 0 then t = 0 end
+		if t > 1 then t = 1 end
+		value = min + (max - min) * t
+		value = value - value % 1 -- whole numbers only
+	end
+	text(label .. ": " .. tostring(value), x, cur.y, C.text)
+	rect(x, y, w, h, C.widget)
+	rect(x, y, w * (value - min) / (max - min), h, C.accent)
+	cur.y = cur.y + 40
+	return value
+end
+
+-- Group box: a titled panel around everything drawn between BeginBox and EndBox
+local boxHeights = {} -- height measured on the previous frame, per title
+
+function UI.BeginBox(title)
+	cur.box = { title = title, y = cur.y, x = cur.x, w = cur.w }
+	rect(cur.x + 4, cur.y, cur.w - 8, boxHeights[title] or 40, C.panel)
+	text(title, cur.x + 10, cur.y + 4, C.accent)
+	cur.x = cur.x + 6
+	cur.w = cur.w - 12
+	cur.y = cur.y + 24
+end
+
+function UI.EndBox()
+	local b = cur.box
+	boxHeights[b.title] = cur.y - b.y + 2
+	cur.x, cur.w = b.x, b.w
+	cur.y = cur.y + 8
+	cur.box = nil
+end
+
+function UI.Destroy()
+	for _, list in pairs(pool) do
+		for _, o in ipairs(list) do
+			o:Remove()
+		end
+	end
+	pool = { Square = {}, Text = {} }
+end
+
+-- UI state read by the auto-farm and map-voting sections below
+local AUTO_SPEED_MIN = 16
+local AUTO_SPEED_MAX = 30
+local autoEnabled = false     -- "auto" checkbox
+local autoSpeed = 26          -- slider (16-30): tween speed for the auto farm
+local mapVoteEnabled = false  -- "Map voting" checkbox
+
+local win = { x = 100, y = 100 }
+local uiStale = false
+
+RunService.Heartbeat:Connect(function()
+	if uiStale then
+		return
+	end
+	-- a newer copy started, or Close was pressed: remove our drawings and stop
+	local current = safe(function() return _G.RoleActionsToken end, token)
+	if current ~= token or not uiRunning then
+		uiStale = true
+		UI.Destroy()
+		return
+	end
+
+	UI.Frame(function()
+		UI.Window(win, "Role Actions", 240)
+
+		-- Role actions: the 40/50 coin option only shows while it's enabled
+		UI.BeginBox("Role actions")
+		local roleOn = UI.Checkbox("Enabled", scriptEnabled)
+		if roleOn ~= scriptEnabled then
+			scriptEnabled = roleOn
+			log(scriptEnabled and "enabled" or "disabled")
+		end
+		if scriptEnabled then
+			use50 = UI.Checkbox("50 coins (off = 40)", use50)
+			UI.Label("Trigger: " .. tostring(triggerValue()) .. (COIN_OVERRIDE and " (override)" or ""))
+		end
+		UI.EndBox()
+
+		-- Auto farm
+		UI.BeginBox("Auto")
+		autoEnabled = UI.Checkbox("auto", autoEnabled)
+		autoSpeed = UI.Slider("Speed", autoSpeed, AUTO_SPEED_MIN, AUTO_SPEED_MAX)
+		UI.EndBox()
+
+		-- Map voting
+		UI.BeginBox("Map voting")
+		mapVoteEnabled = UI.Checkbox("Map voting", mapVoteEnabled)
+		UI.EndBox()
+
+		if UI.Button("Close") then
+			scriptEnabled = false
+			autoEnabled = false
+			mapVoteEnabled = false
+			uiRunning = false
+		end
+		UI.EndWindow()
+	end)
+end)
+
+------------------------------------------------------------------------
+-- Shared stop check for the auto farm / map voting loops
+------------------------------------------------------------------------
+-- true once a newer copy started or Close was pressed
+local function shouldStop()
+	return safe(function() return _G.RoleActionsToken end, token) ~= token or not uiRunning
+end
+
+------------------------------------------------------------------------
+-- Auto farm (your updated script) - runs only while "auto" is checked, speed = slider
+------------------------------------------------------------------------
+do
+    warn("THE COLLECTED MAY NOT BE 100% ACCURATE")
+
+    local map;
+    local coins;
+    local last_coin;
+
+    local players = game:GetService("Players");
+    local localplayer = players.LocalPlayer;
+
+    local camera = workspace.CurrentCamera;
+    local screen_size = camera.ViewportSize;
+
+    local height_offset = Vector3.new(0, 2, 0);
+
+    function draw(type)
+        local new_draw = Drawing.new(type);
+        new_draw.Transparency = 1;
+        new_draw.Visible = true;
+
+        if type == "Text" then
+            new_draw.Size = 15;
+            new_draw.Color = Color3.fromRGB(255, 255, 255);
+            new_draw.Outline = false;
+        end;
+
+        return new_draw;
+    end;
+
+    function is_valid(obj)
+        return obj and obj.Parent ~= nil;
+    end;
+
+    function magnitude(point1, point2)
+        local dx = point2.X - point1.X;
+        local dy = point2.Y - point1.Y;
+        local dz = point2.Z - point1.Z;
+        return math.sqrt(dx*dx + dy*dy + dz*dz);
+    end;
+
+    function get_closest_coin()
+        local closest_coin = nil;
+        local closest_distance = math.huge;
+
+        local character = localplayer.Character;
+        if not character then return nil, closest_distance end;
+
+        local humanoidrootpart = character:FindFirstChild("HumanoidRootPart");
+        if not humanoidrootpart then return nil, closest_distance end;
+
+        local coin_container = map:FindFirstChild("CoinContainer");
+        if not coin_container then return nil, closest_distance end;
+
+        for _, coin in next, coin_container:GetChildren() do
+            if coin ~= last_coin and is_valid(coin) and coin:FindFirstChild("TouchInterest") and coin:FindFirstChild("CoinVisual") then
+                local coin_distance = magnitude(coin.Position, humanoidrootpart.Position);
+                if coin_distance < closest_distance then
+                    closest_coin = coin;
+                    closest_distance = coin_distance;
+                end;
+            end;
+        end;
+
+        return closest_coin, closest_distance;
+    end;
+
+    local can_tween = true;
+
+    function tween_position(object, target, duration)
+        local start_time = os.clock();
+        local start_pos = object.Position;
+        local end_time = start_time + duration;
+        can_tween = false;
+
+        while os.clock() < end_time do
+            if (not is_valid(object)) or (not is_valid(target) or (not is_valid(map))) then
+                break;
+            end;
+
+            -- unchecked "auto" / Close / newer copy: stop mid-tween without snapping to the coin
+            if (not autoEnabled) or shouldStop() then
+                can_tween = true;
+                return;
+            end;
+
+            local alpha = (os.clock() - start_time) / duration;
+            if alpha > 1 then alpha = 1 end;
+
+            local target_pos = target.Position + height_offset;
+            local tx, ty, tz = target_pos.X, target_pos.Y, target_pos.Z;
+            local sx, sy, sz = start_pos.X, start_pos.Y, start_pos.Z;
+
+            object.Position = Vector3.new(
+                sx + (tx - sx) * alpha,
+                sy + (ty - sy) * alpha,
+                sz + (tz - sz) * alpha
+            );
+            object.Velocity = Vector3.new(0, 0, 0);
+
+            task.wait(); -- yield a frame so the UI and the other loops keep running
+        end;
+
+        can_tween = true;
+        object.Position = target.Position + height_offset;
+    end;
+
+    function set_noclip()
+        local character = localplayer.Character;
+        if character then
+            for i, v in next, character:GetChildren() do
+                if v:IsA("Part") or v:IsA("MeshPart") or v:IsA("BasePart") then
+                    v.CanCollide = false;
+                end;
+            end;
+        end;
+    end;
+
+    local status = draw("Text");
+    status.Center = true;
+    status.Visible = false;
+
+    -- [[ STATS ]] --
+    local start_time = os.clock();
+    local total_coins = 0;
+    local last_count = 0;
+    local last_label_update = 0;
+
+    local time_label = draw("Text");
+    time_label.Center = true;
+    time_label.Visible = false;
+
+    local rate_label = draw("Text");
+    rate_label.Center = true;
+    rate_label.Visible = false;
+
+    local collected_label = draw("Text");
+    collected_label.Center = true;
+    collected_label.Visible = false;
+
+    function format_time(seconds)
+        local h = math.floor(seconds / 3600);
+        local m = math.floor((seconds % 3600) / 60);
+        local s = math.floor(seconds % 60);
+        return string.format("%02d:%02d:%02d", h, m, s);
+    end;
+
+    function update_stats()
+        local elapsed = os.clock() - start_time;
+
+        local current = 0;
+        if coins then
+            current = tonumber((coins.Text:gsub("%D", ""))) or 0;
+        end;
+
+        -- only count increases; a drop means the bag reset for a new round
+        local picked_up = false;
+        if current > last_count then
+            total_coins = total_coins + (current - last_count);
+            picked_up = true;
+        end;
+        last_count = current;
+
+        -- labels refresh instantly on a pickup, otherwise every 0.25 seconds
+        if not picked_up and os.clock() - last_label_update < 0.25 then return end;
+        last_label_update = os.clock();
+
+        local hourly_rate = 0;
+        if elapsed > 0 then
+            hourly_rate = (total_coins / elapsed) * 3600;
+        end;
+
+        time_label.Text = "Time: " .. format_time(elapsed);
+        rate_label.Text = "Rate: " .. math.floor(hourly_rate) .. " / hour";
+        collected_label.Text = "Collected: " .. total_coins;
+    end;
+
+    function update_auto_farm()
+        screen_size = camera.ViewportSize;
+        local base_y = screen_size.Y * 0.2;
+        status.Visible = true;
+        time_label.Visible = true;
+        rate_label.Visible = true;
+        collected_label.Visible = true;
+        status.Position = Vector2.new(screen_size.X / 2, base_y);
+        time_label.Position = Vector2.new(screen_size.X / 2, base_y + 20);
+        rate_label.Position = Vector2.new(screen_size.X / 2, base_y + 40);
+        collected_label.Position = Vector2.new(screen_size.X / 2, base_y + 60);
+
+        for _, v in next, workspace:GetChildren() do
+            if v:FindFirstChild("Spawns") and v.Name ~= "Lobby" then
+                map = v;
+            end;
+        end;
+
+        set_noclip();
+
+        pcall(function() 
+            coins = localplayer.PlayerGui.MainGUI.Game.CoinBags.Container.Coin.CurrencyFrame.Icon.Coins
+        end);
+
+        update_stats();
+
+        local character = localplayer.Character;
+        if character then
+            local humanoidrootpart = character:FindFirstChild("HumanoidRootPart");
+            if humanoidrootpart then
+                if (is_valid(map)) and coins.Text ~= "50" then
+                    local closest_coin, coin_distance = get_closest_coin();
+
+                    if is_valid(closest_coin) then
+                        last_coin = closest_coin;
+                        humanoidrootpart.Velocity = Vector3.new(0, 0, 0);
+                        status.Text = "Auto Farming Status: Currently " .. coins.Text .. " Coins";
+
+                        if (can_tween) then
+                            spawn(function() 
+                                tween_position(humanoidrootpart, closest_coin, coin_distance / autoSpeed); 
+                            end);
+                        end;
+                    end;
+                else
+                    if (coins.Text == "50") then
+                        status.Text = "Auto Farm Status: Coin Full";
+                    else
+                        status.Text = "Auto Farm Status: IDLE";
+                    end;
+
+                    humanoidrootpart.Velocity = Vector3.new(0, 0, 0);
+                    -- tween_position(humanoidrootpart, game.Workspace.Lobby.Map.zombieking.HumanoidRootPart, tween_duration);
+                end;
+            else
+                status.Text = "Auto Farm Status: Can't find RootPart";
+            end;
+        else
+            status.Text = "Auto Farm Status: Can't find Character";
+        end;
+    end;
+
+    -- was: while true do update_auto_farm(); end  (now gated by the checkbox, yields, survives errors)
+    task.spawn(function()
+        local lastErr = nil;
+        local wasEnabled = false;
+        while true do
+            if shouldStop() then
+                status:Remove();
+                time_label:Remove();
+                rate_label:Remove();
+                collected_label:Remove();
+                return;
+            end;
+
+            if autoEnabled then
+                if not wasEnabled then
+                    wasEnabled = true;
+                    -- restart the stats each time auto is switched on (the timer used to start when the script did)
+                    start_time = os.clock();
+                    total_coins = 0;
+                    last_count = 0;
+                    last_label_update = 0;
+                end;
+
+                local ok, err = pcall(update_auto_farm);
+                if not ok and err ~= lastErr then
+                    lastErr = err;
+                    log("auto farm error:", err);
+                end;
+                task.wait();
+            else
+                wasEnabled = false;
+                status.Visible = false;
+                time_label.Visible = false;
+                rate_label.Visible = false;
+                collected_label.Visible = false;
+                task.wait(0.25);
+            end;
+        end;
+    end);
+end
+
+------------------------------------------------------------------------
+-- Map voting (your updated script) - runs only while "Map voting" is checked
+------------------------------------------------------------------------
+do
+    warn("updated to regular lobby")
+    local players = game:GetService("Players")
+    local localplayer = players.LocalPlayer
+
+    local priority = {
+        "Hospital 3",
+        "Office 3",
+        "House 2",
+        "Bank 2",
+        "Mansion 2",
+        "Workplace",
+        "Beach Resort",
+        "Police Station",
+        "Bio Lab",
+        "Research Facility",
+        "Factory",
+        "Pier",
+        "Mil Base",
+        "Yacht",
+        "Hotel 2",
+    }
+
+    local pads = nil
+    local hasTPd = false
+    local wasEnabled = false
+    local lastMaps = {}
+
+    -- looks the vote pads up when first needed, so a missing lobby can't break the rest of the script
+    local function loadPads()
+        local found = safe(function()
+            return {
+                game.Workspace.RegularLobby.VotePad1,
+                game.Workspace.RegularLobby.VotePad2,
+                game.Workspace.RegularLobby.VotePad3,
+            }
+        end, nil)
+        if not found or not found[1] or not found[2] or not found[3] then
+            return nil
+        end
+        for _, pad in next, found do
+            pcall(function()
+                lastMaps[pad] = pad.VoteInfoGui.Container.MapName.Text
+            end)
+        end
+        return found
+    end
+
+    -- one pass of your original loop body
+    local function voteStep()
+        local mapsChanged = false
+        for _, pad in next, pads do
+            pcall(function()
+                local text = pad.VoteInfoGui.Container.MapName.Text
+                if text ~= lastMaps[pad] then
+                    mapsChanged = true
+                end
+            end)
+        end
+
+        if mapsChanged then
+            hasTPd = false
+            for _, pad in next, pads do
+                pcall(function()
+                    lastMaps[pad] = pad.VoteInfoGui.Container.MapName.Text
+                end)
+            end
+        end
+
+        if not hasTPd then
+            for _, mapname in next, priority do
+                if hasTPd then break end
+                for _, pad in next, pads do
+                    pcall(function()
+                        local text = pad.VoteInfoGui.Container.MapName.Text
+                        if text == mapname then
+                            local character = localplayer.Character
+                            if character then
+                                local hrp = character:FindFirstChild("HumanoidRootPart")
+                                if hrp then
+                                    hrp.Position = pad.Pad.Position + Vector3.new(0, 5, 0)
+                                    hrp.Velocity = Vector3.new(0, 0, 0)
+                                    hasTPd = true
+                                end
+                            end
+                        end
+                    end)
+                end
+            end
+        end
+    end
+
+    -- was: while true do ... task.wait(1) end  (now gated by the checkbox)
+    task.spawn(function()
+        local lastErr = nil
+        while true do
+            if shouldStop() then
+                return
+            end
+
+            if mapVoteEnabled then
+                if not wasEnabled then
+                    wasEnabled = true
+                    hasTPd = false -- vote again each time it's switched on
+                end
+                if not pads then
+                    pads = loadPads()
+                end
+                if pads then
+                    local ok, err = pcall(voteStep)
+                    if not ok and err ~= lastErr then
+                        lastErr = err
+                        log("map voting error:", err)
+                    end
+                end
+            else
+                wasEnabled = false
+            end
+
+            task.wait(1)
+        end
+    end)
+end
+
+------------------------------------------------------------------------
+-- Main loop
+------------------------------------------------------------------------
+log("started as " .. LocalPlayer.Name .. " - trigger at " .. triggerValue() .. " coins")
+
+task.spawn(function()
+	local armed = true -- fire once per time the count reaches the trigger
+
+	while true do
+		local current = safe(function() return _G.RoleActionsToken end, token)
+		if current ~= token then
+			log("a newer copy started - this one is stopping")
+			return
+		end
+		if not uiRunning then
+			log("closed - stopping")
+			return
+		end
+
+		local ok, err = pcall(function()
+			local value = readCoins()
+			if not value then
+				return
+			end
+
+			if value >= triggerValue() then
+				if scriptEnabled and armed and myRoot() then
+					armed = false
+					runForRole()
+				end
+			else
+				armed = true -- count dropped (new round), ready again
+			end
+		end)
+
+		if not ok then
+			log("ERROR:", err)
+			coinsLabel = nil
+		end
+
+		task.wait(POLL_INTERVAL)
+	end
+end)
