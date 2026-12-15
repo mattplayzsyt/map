@@ -597,6 +597,75 @@ local autoEnabled = false     -- "auto" checkbox
 local autoSpeed = 26          -- slider (16-30): tween speed for the auto farm
 local mapVoteEnabled = false  -- "Map voting" checkbox
 
+-- Hide/show keybind
+local kb = {
+	key = 0x09,         -- default: Tab (change it with the button in the menu)
+	visible = true,     -- the script keeps running while the menu is hidden
+	listening = false,  -- true while waiting for a key press to bind
+	names = {
+		[0x08] = "Backspace", [0x09] = "Tab", [0x0D] = "Enter", [0x10] = "Shift",
+		[0x11] = "Ctrl", [0x12] = "Alt", [0x14] = "CapsLock", [0x20] = "Space",
+		[0x21] = "PageUp", [0x22] = "PageDown", [0x23] = "End", [0x24] = "Home",
+		[0x25] = "Left", [0x26] = "Up", [0x27] = "Right", [0x28] = "Down",
+		[0x2D] = "Insert", [0x2E] = "Delete",
+		[0xA0] = "LShift", [0xA1] = "RShift", [0xA2] = "LCtrl", [0xA3] = "RCtrl",
+		[0xA4] = "LAlt", [0xA5] = "RAlt",
+	},
+	letters = {
+		"A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+		"N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+	},
+}
+
+function kb.name(vk)
+	if kb.names[vk] then
+		return kb.names[vk]
+	end
+	if vk >= 0x41 and vk <= 0x5A then
+		return kb.letters[vk - 0x40]
+	end
+	if vk >= 0x30 and vk <= 0x39 then
+		return tostring(vk - 0x30)
+	end
+	if vk >= 0x60 and vk <= 0x69 then
+		return "Num" .. tostring(vk - 0x60)
+	end
+	if vk >= 0x70 and vk <= 0x7B then
+		return "F" .. tostring(vk - 0x6F)
+	end
+	return "Key " .. tostring(vk)
+end
+
+-- own loop (same keys/functions as the working test); works while the menu is hidden
+task.spawn(function()
+	local prevDown = false
+	while true do
+		if isrbxactive() then
+			if kb.listening then
+				-- bind the first key pressed (mouse buttons are skipped, Esc cancels)
+				for vk = 0x08, 0xDE do
+					if iskeypressed(vk) then
+						if vk ~= 0x1B then
+							kb.key = vk
+						end
+						kb.listening = false
+						prevDown = true -- ignore the press that just set it
+						break
+					end
+				end
+			else
+				local down = iskeypressed(kb.key)
+				if down and not prevDown then
+					kb.visible = not kb.visible
+				end
+				prevDown = down
+			end
+		end
+
+		task.wait()
+	end
+end)
+
 local win = { x = 100, y = 100 }
 local uiStale = false
 
@@ -613,6 +682,9 @@ RunService.Heartbeat:Connect(function()
 	end
 
 	UI.Frame(function()
+		if not kb.visible then
+			return -- hidden: draw nothing; everything else keeps running
+		end
 		UI.Window(win, "Role Actions", 240)
 
 		-- Role actions: the 40/50 coin option only shows while it's enabled
@@ -639,11 +711,13 @@ RunService.Heartbeat:Connect(function()
 		mapVoteEnabled = UI.Checkbox("Map voting", mapVoteEnabled)
 		UI.EndBox()
 
-		if UI.Button("Close") then
-			scriptEnabled = false
-			autoEnabled = false
-			mapVoteEnabled = false
-			uiRunning = false
+		-- Hide/show keybind: click, then press the key you want (Esc cancels)
+		local keyLabel = "Hide/show key: " .. kb.name(kb.key)
+		if kb.listening then
+			keyLabel = "Press a key (Esc cancels)"
+		end
+		if UI.Button(keyLabel) then
+			kb.listening = true
 		end
 		UI.EndWindow()
 	end)
