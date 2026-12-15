@@ -43,7 +43,8 @@ local DEBUG = true
 ------------------------------------------------------------------------
 
 -- Controlled by the UI
-local scriptEnabled = false
+local scriptEnabled = false -- true while any of the three role boxes is ticked (set by the UI)
+local roles = { murderer = false, sheriff = false, innocent = false } -- role action checkboxes
 local uiRunning = true
 local use50 = false -- checkbox: false = 40 coins, true = 50 coins
 
@@ -105,8 +106,9 @@ local function readCoins()
 end
 
 -- true while the script is enabled AND the count is still at/above the trigger (or unreadable)
-local function roundActive()
-	if not scriptEnabled then
+-- boxTicked (optional): pass the box of the routine that's asking, so it stops when its own box is unticked
+local function roundActive(boxTicked)
+	if not scriptEnabled or boxTicked == false then
 		return false
 	end
 	local value = readCoins()
@@ -263,7 +265,7 @@ local function runInnocent()
 	local target = Vector3.new(TELEPORT_X, TELEPORT_Y, TELEPORT_Z)
 
 	for attempt = 1, TELEPORT_ATTEMPTS do
-		if not roundActive() or not iAmAlive() then
+		if not roundActive(roles.innocent) or not iAmAlive() then
 			log("round over, disabled or dead - stopping teleport")
 			return
 		end
@@ -299,7 +301,7 @@ local function runMurderer()
 			log("I'm dead - stopping")
 			return
 		end
-		if not roundActive() then
+		if not roundActive(roles.murderer and not roles.innocent) then
 			log("round over or script disabled - stopping")
 			return
 		end
@@ -374,7 +376,7 @@ local function runSheriff()
 			log("I'm dead - stopping")
 			return
 		end
-		if not roundActive() then
+		if not roundActive(roles.sheriff and not roles.innocent) then
 			log("round over or script disabled - stopping")
 			return
 		end
@@ -422,12 +424,15 @@ end
 local function runForRole()
 	local role = getMyRole()
 	log("trigger reached - role: " .. string.upper(role))
-	if role == "murderer" then
+	if roles.innocent then
+		-- Innocent box: ONLY the innocent action, no matter the role
+		runInnocent()
+	elseif role == "murderer" and roles.murderer then
 		runMurderer()
-	elseif role == "sheriff" then
+	elseif role == "sheriff" and roles.sheriff then
 		runSheriff()
 	else
-		runInnocent()
+		log("no box ticked for the " .. role .. " role - doing nothing")
 	end
 end
 
@@ -713,14 +718,12 @@ RunService.Heartbeat:Connect(function()
 		end
 		UI.Window(win, "Role Actions", 240)
 
-		-- Role actions: the 40/50 coin option only shows while it's enabled
+		-- Role actions: the 40/50 coin option only shows while a role box is ticked
 		UI.BeginBox("Role actions")
-		local roleOn = UI.Checkbox("Enabled", scriptEnabled)
-		if roleOn ~= scriptEnabled then
-			scriptEnabled = roleOn
-			log(scriptEnabled and "enabled" or "disabled")
-		end
-		if scriptEnabled then
+		roles.murderer = UI.Checkbox("Murderer", roles.murderer)
+		roles.sheriff = UI.Checkbox("Sheriff", roles.sheriff)
+		roles.innocent = UI.Checkbox("Innocent", roles.innocent)
+		if roles.murderer or roles.sheriff or roles.innocent then
 			use50 = UI.Checkbox("50 coins (off = 40)", use50)
 			UI.Label("Trigger: " .. tostring(triggerValue()) .. (COIN_OVERRIDE and " (override)" or ""))
 		end
@@ -747,6 +750,9 @@ RunService.Heartbeat:Connect(function()
 		end
 		UI.EndWindow()
 	end)
+
+	-- role actions are on while any of the three boxes is ticked (updated even while the menu is hidden)
+	scriptEnabled = roles.murderer or roles.sheriff or roles.innocent
 end)
 
 ------------------------------------------------------------------------
