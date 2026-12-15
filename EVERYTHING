@@ -257,8 +257,34 @@ end
 -- Roles
 ------------------------------------------------------------------------
 local function runInnocent()
-	log("INNOCENT: teleporting")
-	teleportTo(TELEPORT_X, TELEPORT_Y, TELEPORT_Z)
+	log("INNOCENT: teleporting in " .. TELEPORT_DELAY .. "s")
+	task.wait(TELEPORT_DELAY)
+
+	local target = Vector3.new(TELEPORT_X, TELEPORT_Y, TELEPORT_Z)
+
+	for attempt = 1, TELEPORT_ATTEMPTS do
+		if not roundActive() or not iAmAlive() then
+			log("round over, disabled or dead - stopping teleport")
+			return
+		end
+
+		teleportTo(TELEPORT_X, TELEPORT_Y, TELEPORT_Z)
+		task.wait(TELEPORT_RETRY_WAIT)
+
+		-- arrived if we're within 10 studs of the spot
+		local hrp = myRoot()
+		local dist = nil
+		if hrp then
+			dist = (hrp.Position - target).Magnitude
+		end
+		if dist and dist < 10 then
+			log("arrived on attempt " .. attempt)
+			return
+		end
+		log("teleport attempt " .. attempt .. " didn't stick (distance: " .. tostring(dist) .. ")")
+	end
+
+	log("gave up teleporting after " .. TELEPORT_ATTEMPTS .. " attempts")
 end
 
 local function runMurderer()
