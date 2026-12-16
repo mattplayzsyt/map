@@ -301,7 +301,7 @@ local function runMurderer()
 			log("I'm dead - stopping")
 			return
 		end
-		if not roundActive(roles.murderer and not roles.innocent) then
+		if not roundActive(roles.murderer) then
 			log("round over or script disabled - stopping")
 			return
 		end
@@ -376,7 +376,7 @@ local function runSheriff()
 			log("I'm dead - stopping")
 			return
 		end
-		if not roundActive(roles.sheriff and not roles.innocent) then
+		if not roundActive(roles.sheriff) then
 			log("round over or script disabled - stopping")
 			return
 		end
@@ -424,13 +424,13 @@ end
 local function runForRole()
 	local role = getMyRole()
 	log("trigger reached - role: " .. string.upper(role))
-	if roles.innocent then
-		-- Innocent box: ONLY the innocent action, no matter the role
-		runInnocent()
-	elseif role == "murderer" and roles.murderer then
+	if role == "murderer" and roles.murderer then
 		runMurderer()
 	elseif role == "sheriff" and roles.sheriff then
 		runSheriff()
+	elseif roles.innocent then
+		-- Reset box: the teleport, for any role that doesn't have its own box ticked
+		runInnocent()
 	else
 		log("no box ticked for the " .. role .. " role - doing nothing")
 	end
@@ -722,7 +722,7 @@ RunService.Heartbeat:Connect(function()
 		UI.BeginBox("Role actions")
 		roles.murderer = UI.Checkbox("Murderer", roles.murderer)
 		roles.sheriff = UI.Checkbox("Sheriff", roles.sheriff)
-		roles.innocent = UI.Checkbox("Innocent", roles.innocent)
+		roles.innocent = UI.Checkbox("Reset", roles.innocent)
 		if roles.murderer or roles.sheriff or roles.innocent then
 			use50 = UI.Checkbox("50 coins (off = 40)", use50)
 			UI.Label("Trigger: " .. tostring(triggerValue()) .. (COIN_OVERRIDE and " (override)" or ""))
@@ -764,285 +764,383 @@ local function shouldStop()
 end
 
 ------------------------------------------------------------------------
--- Auto farm (your updated script) - runs only while "auto" is checked, speed = slider
+-- Auto farm (reworked) - runs only while "auto" is checked, speed = slider
 ------------------------------------------------------------------------
 do
     warn("THE COLLECTED MAY NOT BE 100% ACCURATE")
 
-    local map;
-    local coins;
-    local last_coin;
+    -- tuning
+    local HEIGHT_OFFSET = Vector3.new(0, 2, 0)  -- hover this far above a coin on the first try
+    local PICKUP_WAIT = 0.25    -- seconds to stand on a coin so it registers (your ping is added on top)
+    local MAX_COIN_TRIES = 3    -- tries per coin before it is skipped for a while
+    local SKIP_SECONDS = 5      -- how long a stubborn coin is skipped
+    local NOCLIP_EVERY = 0.15   -- seconds between noclip refreshes
+    local MAP_SCAN_EVERY = 1    -- seconds between map searches
 
-    local players = game:GetService("Players");
-    local localplayer = players.LocalPlayer;
+    local players = game:GetService("Players")
+    local localplayer = players.LocalPlayer
+    local camera = workspace.CurrentCamera
 
-    local camera = workspace.CurrentCamera;
-    local screen_size = camera.ViewportSize;
+    local map = nil
+    local coins = nil           -- the coin count label
+    local skipped = {}          -- coin.Address -> time it may be tried again
+    local last_noclip = 0
+    local last_map_scan = 0
+    local last_layout = 0
 
-    local height_offset = Vector3.new(0, 2, 0);
+    local function draw(kind)
+        local new_draw = Drawing.new(kind)
+        new_draw.Transparency = 1
+        new_draw.Visible = false
+        if kind == "Text" then
+            new_draw.Size = 15
+            new_draw.Color = Color3.fromRGB(255, 255, 255)
+            new_draw.Outline = false
+            new_draw.Center = true
+        end
+        return new_draw
+    end
 
-    function draw(type)
-        local new_draw = Drawing.new(type);
-        new_draw.Transparency = 1;
-        new_draw.Visible = true;
+    local function is_valid(obj)
+        return obj and obj.Parent ~= nil
+    end
 
-        if type == "Text" then
-            new_draw.Size = 15;
-            new_draw.Color = Color3.fromRGB(255, 255, 255);
-            new_draw.Outline = false;
-        end;
+    -- a coin counts as gone once it is destroyed or has lost its touch parts
+    local function coin_gone(coin)
+        return (not is_valid(coin))
+            or (not coin:FindFirstChild("TouchInterest"))
+            or (not coin:FindFirstChild("CoinVisual"))
+    end
 
-        return new_draw;
-    end;
+    -- the farm keeps going only while "auto" is ticked and the script is open
+    local function running()
+        return autoEnabled and uiRunning
+    end
 
-    function is_valid(obj)
-        return obj and obj.Parent ~= nil;
-    end;
-
-    function magnitude(point1, point2)
-        local dx = point2.X - point1.X;
-        local dy = point2.Y - point1.Y;
-        local dz = point2.Z - point1.Z;
-        return math.sqrt(dx*dx + dy*dy + dz*dz);
-    end;
-
-    function get_closest_coin()
-        local closest_coin = nil;
-        local closest_distance = math.huge;
-
-        local character = localplayer.Character;
-        if not character then return nil, closest_distance end;
-
-        local humanoidrootpart = character:FindFirstChild("HumanoidRootPart");
-        if not humanoidrootpart then return nil, closest_distance end;
-
-        local coin_container = map:FindFirstChild("CoinContainer");
-        if not coin_container then return nil, closest_distance end;
-
-        for _, coin in next, coin_container:GetChildren() do
-            if coin ~= last_coin and is_valid(coin) and coin:FindFirstChild("TouchInterest") and coin:FindFirstChild("CoinVisual") then
-                local coin_distance = magnitude(coin.Position, humanoidrootpart.Position);
-                if coin_distance < closest_distance then
-                    closest_coin = coin;
-                    closest_distance = coin_distance;
-                end;
-            end;
-        end;
-
-        return closest_coin, closest_distance;
-    end;
-
-    local can_tween = true;
-
-    function tween_position(object, target, duration)
-        local start_time = os.clock();
-        local start_pos = object.Position;
-        local end_time = start_time + duration;
-        can_tween = false;
-
-        while os.clock() < end_time do
-            if (not is_valid(object)) or (not is_valid(target) or (not is_valid(map))) then
-                break;
-            end;
-
-            -- unchecked "auto" / Close / newer copy: stop mid-tween without snapping to the coin
-            if (not autoEnabled) or shouldStop() then
-                can_tween = true;
-                return;
-            end;
-
-            local alpha = (os.clock() - start_time) / duration;
-            if alpha > 1 then alpha = 1 end;
-
-            local target_pos = target.Position + height_offset;
-            local tx, ty, tz = target_pos.X, target_pos.Y, target_pos.Z;
-            local sx, sy, sz = start_pos.X, start_pos.Y, start_pos.Z;
-
-            object.Position = Vector3.new(
-                sx + (tx - sx) * alpha,
-                sy + (ty - sy) * alpha,
-                sz + (tz - sz) * alpha
-            );
-            object.Velocity = Vector3.new(0, 0, 0);
-
-            task.wait(); -- yield a frame so the UI and the other loops keep running
-        end;
-
-        can_tween = true;
-        object.Position = target.Position + height_offset;
-    end;
-
-    function set_noclip()
-        local character = localplayer.Character;
-        if character then
-            for i, v in next, character:GetChildren() do
-                if v:IsA("Part") or v:IsA("MeshPart") or v:IsA("BasePart") then
-                    v.CanCollide = false;
-                end;
-            end;
-        end;
-    end;
-
-    local status = draw("Text");
-    status.Center = true;
-    status.Visible = false;
+    local status = draw("Text")
+    local time_label = draw("Text")
+    local rate_label = draw("Text")
+    local collected_label = draw("Text")
 
     -- [[ STATS ]] --
-    local start_time = os.clock();
-    local total_coins = 0;
-    local last_count = 0;
-    local last_label_update = 0;
+    local start_time = tick()
+    local total_coins = 0
+    local last_count = 0
+    local last_label_update = 0
 
-    local time_label = draw("Text");
-    time_label.Center = true;
-    time_label.Visible = false;
+    local function pad2(n)
+        if n < 10 then
+            return "0" .. tostring(n)
+        end
+        return tostring(n)
+    end
 
-    local rate_label = draw("Text");
-    rate_label.Center = true;
-    rate_label.Visible = false;
+    local function format_time(seconds)
+        local h = seconds / 3600
+        h = h - h % 1
+        local m = (seconds % 3600) / 60
+        m = m - m % 1
+        local s = seconds % 60
+        s = s - s % 1
+        return pad2(h) .. ":" .. pad2(m) .. ":" .. pad2(s)
+    end
 
-    local collected_label = draw("Text");
-    collected_label.Center = true;
-    collected_label.Visible = false;
+    local function update_stats()
+        local now = tick()
+        local elapsed = now - start_time
 
-    function format_time(seconds)
-        local h = math.floor(seconds / 3600);
-        local m = math.floor((seconds % 3600) / 60);
-        local s = math.floor(seconds % 60);
-        return string.format("%02d:%02d:%02d", h, m, s);
-    end;
-
-    function update_stats()
-        local elapsed = os.clock() - start_time;
-
-        local current = 0;
-        if coins then
-            current = tonumber((coins.Text:gsub("%D", ""))) or 0;
-        end;
+        local current = 0
+        if is_valid(coins) then
+            current = tonumber(coins.Text) or 0
+        end
 
         -- only count increases; a drop means the bag reset for a new round
-        local picked_up = false;
+        local picked_up = false
         if current > last_count then
-            total_coins = total_coins + (current - last_count);
-            picked_up = true;
-        end;
-        last_count = current;
+            total_coins = total_coins + (current - last_count)
+            picked_up = true
+        end
+        last_count = current
 
         -- labels refresh instantly on a pickup, otherwise every 0.25 seconds
-        if not picked_up and os.clock() - last_label_update < 0.25 then return end;
-        last_label_update = os.clock();
+        if not picked_up and now - last_label_update < 0.25 then
+            return
+        end
+        last_label_update = now
 
-        local hourly_rate = 0;
+        local hourly_rate = 0
         if elapsed > 0 then
-            hourly_rate = (total_coins / elapsed) * 3600;
-        end;
+            hourly_rate = (total_coins / elapsed) * 3600
+        end
+        hourly_rate = hourly_rate - hourly_rate % 1
 
-        time_label.Text = "Time: " .. format_time(elapsed);
-        rate_label.Text = "Rate: " .. math.floor(hourly_rate) .. " / hour";
-        collected_label.Text = "Collected: " .. total_coins;
-    end;
+        time_label.Text = "Time: " .. format_time(elapsed)
+        rate_label.Text = "Rate: " .. tostring(hourly_rate) .. " / hour"
+        collected_label.Text = "Collected: " .. tostring(total_coins)
+    end
 
-    function update_auto_farm()
-        screen_size = camera.ViewportSize;
-        local base_y = screen_size.Y * 0.2;
-        status.Visible = true;
-        time_label.Visible = true;
-        rate_label.Visible = true;
-        collected_label.Visible = true;
-        status.Position = Vector2.new(screen_size.X / 2, base_y);
-        time_label.Position = Vector2.new(screen_size.X / 2, base_y + 20);
-        rate_label.Position = Vector2.new(screen_size.X / 2, base_y + 40);
-        collected_label.Position = Vector2.new(screen_size.X / 2, base_y + 60);
+    local function update_layout()
+        local size = camera.ViewportSize
+        local base_y = size.Y * 0.2
+        status.Position = Vector2.new(size.X / 2, base_y)
+        time_label.Position = Vector2.new(size.X / 2, base_y + 20)
+        rate_label.Position = Vector2.new(size.X / 2, base_y + 40)
+        collected_label.Position = Vector2.new(size.X / 2, base_y + 60)
+    end
 
-        for _, v in next, workspace:GetChildren() do
-            if v:FindFirstChild("Spawns") and v.Name ~= "Lobby" then
-                map = v;
-            end;
-        end;
+    -- looked up now and then instead of every frame
+    local function refresh_map()
+        local now = tick()
+        if now - last_map_scan < MAP_SCAN_EVERY then
+            return
+        end
+        last_map_scan = now
 
-        set_noclip();
+        local found = nil
+        for _, v in ipairs(workspace:GetChildren()) do
+            if v.Name ~= "Lobby" and v:FindFirstChild("Spawns") then
+                found = v
+            end
+        end
+        if found then
+            local changed = (not is_valid(map)) or found.Address ~= map.Address
+            map = found
+            if changed then
+                skipped = {} -- new round: forget which coins were skipped
+            end
+        end
+    end
 
-        pcall(function() 
+    -- only looked up again when the label is gone (e.g. after a respawn)
+    local function refresh_coins()
+        if is_valid(coins) then
+            return
+        end
+        pcall(function()
             coins = localplayer.PlayerGui.MainGUI.Game.CoinBags.Container.Coin.CurrencyFrame.Icon.Coins
-        end);
+        end)
+    end
 
-        update_stats();
+    -- noclip, but only every NOCLIP_EVERY seconds
+    local function noclip()
+        local now = tick()
+        if now - last_noclip < NOCLIP_EVERY then
+            return
+        end
+        last_noclip = now
 
-        local character = localplayer.Character;
+        local character = localplayer.Character
         if character then
-            local humanoidrootpart = character:FindFirstChild("HumanoidRootPart");
-            if humanoidrootpart then
-                if (is_valid(map)) and coins.Text ~= "50" then
-                    local closest_coin, coin_distance = get_closest_coin();
+            for _, v in ipairs(character:GetChildren()) do
+                if v:IsA("Part") or v:IsA("MeshPart") or v:IsA("BasePart") then
+                    v.CanCollide = false
+                end
+            end
+        end
+    end
 
-                    if is_valid(closest_coin) then
-                        last_coin = closest_coin;
-                        humanoidrootpart.Velocity = Vector3.new(0, 0, 0);
-                        status.Text = "Auto Farming Status: Currently " .. coins.Text .. " Coins";
+    -- nearest coin that is still there and not currently being skipped
+    local function get_closest_coin(hrp)
+        local container = map:FindFirstChild("CoinContainer")
+        if not container then
+            return nil
+        end
 
-                        if (can_tween) then
-                            spawn(function() 
-                                tween_position(humanoidrootpart, closest_coin, coin_distance / autoSpeed); 
-                            end);
-                        end;
-                    end;
-                else
-                    if (coins.Text == "50") then
-                        status.Text = "Auto Farm Status: Coin Full";
-                    else
-                        status.Text = "Auto Farm Status: IDLE";
-                    end;
+        local now = tick()
+        local best = nil
+        local best_dist = 1000000000
+        for _, coin in ipairs(container:GetChildren()) do
+            if not coin_gone(coin) then
+                local retry_at = skipped[coin.Address]
+                if not retry_at or now >= retry_at then
+                    local d = (coin.Position - hrp.Position).Magnitude
+                    if d < best_dist then
+                        best = coin
+                        best_dist = d
+                    end
+                end
+            end
+        end
+        return best
+    end
 
-                    humanoidrootpart.Velocity = Vector3.new(0, 0, 0);
-                    -- tween_position(humanoidrootpart, game.Workspace.Lobby.Map.zombieking.HumanoidRootPart, tween_duration);
-                end;
+    -- smooth flight to the coin; false if it was interrupted
+    local function fly_to(hrp, coin, offset)
+        local start_pos = hrp.Position
+        local duration = (coin.Position + offset - start_pos).Magnitude / autoSpeed
+        if duration < 0.05 then
+            duration = 0.05
+        end
+        local started = tick()
+
+        while true do
+            if not running() then
+                return false
+            end
+            if (not is_valid(hrp)) or coin_gone(coin) or (not is_valid(map)) then
+                return false
+            end
+
+            local alpha = (tick() - started) / duration
+            if alpha >= 1 then
+                break
+            end
+
+            local target_pos = coin.Position + offset
+            hrp.Position = start_pos + (target_pos - start_pos) * alpha
+            hrp.Velocity = Vector3.new(0, 0, 0)
+            noclip()
+            update_stats()
+            task.wait()
+        end
+
+        hrp.Position = coin.Position + offset
+        hrp.Velocity = Vector3.new(0, 0, 0)
+        return true
+    end
+
+    -- stand on the coin until it registers (or the wait runs out)
+    local function wait_for_pickup(hrp, coin, offset)
+        local ok, ping = pcall(GetPingValue)
+        if not ok or type(ping) ~= "number" then
+            ping = 0
+        end
+        local limit = PICKUP_WAIT + ping / 1000
+        local started = tick()
+
+        while tick() - started < limit do
+            if not running() or not is_valid(hrp) then
+                return false
+            end
+            if coin_gone(coin) then
+                return true
+            end
+            hrp.Position = coin.Position + offset
+            hrp.Velocity = Vector3.new(0, 0, 0)
+            noclip()
+            update_stats()
+            task.wait()
+        end
+        return coin_gone(coin)
+    end
+
+    -- go to one coin, stay on it until it registers, retry if it doesn't
+    local function collect(hrp, coin)
+        for attempt = 1, MAX_COIN_TRIES do
+            if not running() or coin_gone(coin) then
+                return
+            end
+
+            -- first try hovers above the coin, retries sit right on it
+            local offset = HEIGHT_OFFSET
+            if attempt > 1 then
+                offset = Vector3.new(0, 0, 0)
+            end
+
+            if not fly_to(hrp, coin, offset) then
+                return
+            end
+            if wait_for_pickup(hrp, coin, offset) then
+                return
+            end
+        end
+
+        if running() and not coin_gone(coin) then
+            skipped[coin.Address] = tick() + SKIP_SECONDS
+            log("a coin wouldn't register - skipping it for " .. tostring(SKIP_SECONDS) .. "s")
+        end
+    end
+
+    local function farm_step()
+        local now = tick()
+        status.Visible = true
+        time_label.Visible = true
+        rate_label.Visible = true
+        collected_label.Visible = true
+        if now - last_layout > 0.5 then
+            last_layout = now
+            update_layout()
+        end
+
+        refresh_map()
+        refresh_coins()
+        update_stats()
+        noclip()
+
+        local character = localplayer.Character
+        if not character then
+            status.Text = "Auto Farm Status: Can't find Character"
+            return
+        end
+        local hrp = character:FindFirstChild("HumanoidRootPart")
+        if not hrp then
+            status.Text = "Auto Farm Status: Can't find RootPart"
+            return
+        end
+        if not is_valid(coins) then
+            status.Text = "Auto Farm Status: Can't find coin counter"
+            return
+        end
+
+        if is_valid(map) and coins.Text ~= "50" then
+            local coin = get_closest_coin(hrp)
+            if coin then
+                status.Text = "Auto Farming Status: Currently " .. coins.Text .. " Coins"
+                collect(hrp, coin)
             else
-                status.Text = "Auto Farm Status: Can't find RootPart";
-            end;
+                status.Text = "Auto Farm Status: Looking for coins"
+                hrp.Velocity = Vector3.new(0, 0, 0)
+                task.wait(0.1) -- nothing to grab right now, don't rescan every frame
+            end
         else
-            status.Text = "Auto Farm Status: Can't find Character";
-        end;
-    end;
+            if coins.Text == "50" then
+                status.Text = "Auto Farm Status: Coin Full"
+            else
+                status.Text = "Auto Farm Status: IDLE"
+            end
+            hrp.Velocity = Vector3.new(0, 0, 0)
+        end
+    end
 
-    -- was: while true do update_auto_farm(); end  (now gated by the checkbox, yields, survives errors)
+    -- gated by the checkbox, yields, survives errors
     task.spawn(function()
-        local lastErr = nil;
-        local wasEnabled = false;
+        local lastErr = nil
+        local wasEnabled = false
         while true do
             if shouldStop() then
-                status:Remove();
-                time_label:Remove();
-                rate_label:Remove();
-                collected_label:Remove();
-                return;
-            end;
+                status:Remove()
+                time_label:Remove()
+                rate_label:Remove()
+                collected_label:Remove()
+                return
+            end
 
             if autoEnabled then
                 if not wasEnabled then
-                    wasEnabled = true;
-                    -- restart the stats each time auto is switched on (the timer used to start when the script did)
-                    start_time = os.clock();
-                    total_coins = 0;
-                    last_count = 0;
-                    last_label_update = 0;
-                end;
+                    wasEnabled = true
+                    -- restart the stats each time auto is switched on
+                    start_time = tick()
+                    total_coins = 0
+                    last_count = 0
+                    last_label_update = 0
+                end
 
-                local ok, err = pcall(update_auto_farm);
+                local ok, err = pcall(farm_step)
                 if not ok and err ~= lastErr then
-                    lastErr = err;
-                    log("auto farm error:", err);
-                end;
-                task.wait();
+                    lastErr = err
+                    log("auto farm error:", err)
+                end
+                task.wait()
             else
-                wasEnabled = false;
-                status.Visible = false;
-                time_label.Visible = false;
-                rate_label.Visible = false;
-                collected_label.Visible = false;
-                task.wait(0.25);
-            end;
-        end;
-    end);
+                wasEnabled = false
+                status.Visible = false
+                time_label.Visible = false
+                rate_label.Visible = false
+                collected_label.Visible = false
+                task.wait(0.25)
+            end
+        end
+    end)
 end
 
 ------------------------------------------------------------------------
