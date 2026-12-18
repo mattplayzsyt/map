@@ -31,7 +31,7 @@ local KNIFE_KEY = 0x31
 local GUN_KEY = 0x31
 
 local STAB_DISTANCE = 2       -- studs behind the target when stabbing
-local SHOOT_DISTANCE = 8      -- studs from the murderer when shooting
+local SHOOT_DISTANCE = 6      -- studs from the murderer when shooting
 local STAB_WAIT = 0.4         -- seconds to wait after a stab before checking if they died
 local SHOT_WAIT = 0.6         -- seconds between shots
 local MAX_ATTEMPTS_PER_TARGET = 3  -- stabs per player before giving up on them
