@@ -31,7 +31,7 @@ local KNIFE_KEY = 0x31
 local GUN_KEY = 0x31
 
 local STAB_DISTANCE = 2       -- studs behind the target when stabbing
-local SHOOT_DISTANCE = 5      -- studs from the murderer when shooting
+local SHOOT_DISTANCE = 8      -- studs from the murderer when shooting
 local STAB_WAIT = 0.4         -- seconds to wait after a stab before checking if they died
 local SHOT_WAIT = 0.6         -- seconds between shots
 local MAX_ATTEMPTS_PER_TARGET = 3  -- stabs per player before giving up on them
@@ -1147,49 +1147,82 @@ end
 -- Map voting (your updated script) - runs only while "Map voting" is checked
 ------------------------------------------------------------------------
 do
-    warn("updated to regular lobby")
+    warn("christmas 2026")
     local players = game:GetService("Players")
     local localplayer = players.LocalPlayer
 
     local priority = {
         "Hospital 3",
         "Office 3",
+        "Log Cabin",
         "House 2",
         "Bank 2",
         "Mansion 2",
+        "Ice Castle",
         "Workplace",
-        "Beach Resort",
+        "Workshop",
         "Police Station",
+        "Train Station",
         "Bio Lab",
         "Research Facility",
         "Factory",
-        "Pier",
+        "Ski Lodge",
         "Mil Base",
-        "Yacht",
         "Hotel 2",
     }
 
     local pads = nil
     local hasTPd = false
     local wasEnabled = false
+    local warnedPads = false
     local lastMaps = {}
+
+    -- the map name on a vote pad (looks on the VotePad itself, then on its Pad part)
+    local function getText(pad)
+        local ok, text = pcall(function()
+            local gui = pad:FindFirstChild("VoteInfoGui")
+            if not gui then
+                local part = pad:FindFirstChild("Pad")
+                gui = part and part:FindFirstChild("VoteInfoGui")
+            end
+            return gui.Container.MapName.Text
+        end)
+        if ok and text ~= "" then
+            return text
+        end
+        return nil
+    end
 
     -- looks the vote pads up when first needed, so a missing lobby can't break the rest of the script
     local function loadPads()
         local found = safe(function()
             return {
-                game.Workspace.RegularLobby.VotePad1,
-                game.Workspace.RegularLobby.VotePad2,
-                game.Workspace.RegularLobby.VotePad3,
+                game.Workspace.Lobby.VotePads.VotePad1,
+                game.Workspace.Lobby.VotePads.VotePad2,
+                game.Workspace.Lobby.VotePads.VotePad3,
             }
         end, nil)
-        if not found or not found[1] or not found[2] or not found[3] then
+
+        local complete = found ~= nil
+        if complete then
+            for i = 1, 3 do
+                -- each VotePad needs its Pad part (that's where we teleport to)
+                if not found[i] or not found[i]:FindFirstChild("Pad") then
+                    complete = false
+                end
+            end
+        end
+
+        if not complete then
+            if not warnedPads then
+                warnedPads = true
+                log("map voting: can't find Lobby.VotePads.VotePad1-3 (with a Pad each) yet - retrying")
+            end
             return nil
         end
-        for _, pad in next, found do
-            pcall(function()
-                lastMaps[pad] = pad.VoteInfoGui.Container.MapName.Text
-            end)
+
+        for _, pad in ipairs(found) do
+            lastMaps[pad] = getText(pad)
         end
         return found
     end
@@ -1197,31 +1230,25 @@ do
     -- one pass of your original loop body
     local function voteStep()
         local mapsChanged = false
-        for _, pad in next, pads do
-            pcall(function()
-                local text = pad.VoteInfoGui.Container.MapName.Text
-                if text ~= lastMaps[pad] then
-                    mapsChanged = true
-                end
-            end)
+        for _, pad in ipairs(pads) do
+            if getText(pad) ~= lastMaps[pad] then
+                mapsChanged = true
+            end
         end
 
         if mapsChanged then
             hasTPd = false
-            for _, pad in next, pads do
-                pcall(function()
-                    lastMaps[pad] = pad.VoteInfoGui.Container.MapName.Text
-                end)
+            for _, pad in ipairs(pads) do
+                lastMaps[pad] = getText(pad)
             end
         end
 
         if not hasTPd then
-            for _, mapname in next, priority do
+            for _, mapname in ipairs(priority) do
                 if hasTPd then break end
-                for _, pad in next, pads do
-                    pcall(function()
-                        local text = pad.VoteInfoGui.Container.MapName.Text
-                        if text == mapname then
+                for _, pad in ipairs(pads) do
+                    if getText(pad) == mapname then
+                        pcall(function()
                             local character = localplayer.Character
                             if character then
                                 local hrp = character:FindFirstChild("HumanoidRootPart")
@@ -1231,8 +1258,9 @@ do
                                     hasTPd = true
                                 end
                             end
-                        end
-                    end)
+                        end)
+                    end
+                    if hasTPd then break end
                 end
             end
         end
