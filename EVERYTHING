@@ -10,7 +10,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
 local mouse = LocalPlayer:GetMouse()
-
+warn("updated 1")
 ------------------------------------------------------------------------
 -- SETTINGS (change these)
 ------------------------------------------------------------------------
@@ -22,7 +22,7 @@ local COIN_OVERRIDE = nil
 local TELEPORT_X = 111
 local TELEPORT_Y = -500
 local TELEPORT_Z = 9074
-local TELEPORT_DELAY = 2 -- seconds to wait before the innocent teleport
+local TELEPORT_DELAY =0.5-- seconds to wait before the innocent teleport
 local TELEPORT_ATTEMPTS = 3        -- how many times the innocent tries to teleport
 local TELEPORT_RETRY_WAIT = 1   -- seconds to wait before checking if it worked
 
@@ -31,7 +31,7 @@ local KNIFE_KEY = 0x31
 local GUN_KEY = 0x31
 
 local STAB_DISTANCE = 2       -- studs behind the target when stabbing
-local SHOOT_DISTANCE = 6      -- studs from the murderer when shooting
+local SHOOT_DISTANCE = 8      -- studs from the murderer when shooting
 local STAB_WAIT = 0.4         -- seconds to wait after a stab before checking if they died
 local SHOT_WAIT = 0.6         -- seconds between shots
 local MAX_ATTEMPTS_PER_TARGET = 3  -- stabs per player before giving up on them
@@ -61,7 +61,7 @@ end
 
 local COINS_PATH = {
 	"MainGUI", "Game", "CoinBags", "Container",
-	"Coin", "CurrencyFrame", "Icon", "Coins",
+	"SnowToken", "CurrencyFrame", "Icon", "Coins",
 }
 
 local function log(...)
@@ -776,17 +776,27 @@ do
     local SKIP_SECONDS = 5      -- how long a stubborn coin is skipped
     local NOCLIP_EVERY = 0.15   -- seconds between noclip refreshes
     local MAP_SCAN_EVERY = 1    -- seconds between map searches
+    local LABEL_REFRESH = 0.5   -- seconds between coin counter lookups
 
     local players = game:GetService("Players")
     local localplayer = players.LocalPlayer
     local camera = workspace.CurrentCamera
 
     local map = nil
-    local coins = nil           -- the coin count label
-    local skipped = {}          -- coin.Address -> time it may be tried again
+    local map_found_at = 0
+    local seen_valid_coin = false     -- diagnostics: has this round shown a usable coin yet
+    local warned_structure = false
+    local coins = nil                 -- the coin count label
+    local skipped = {}                -- coin.Address -> time it may be tried again
     local last_noclip = 0
     local last_map_scan = 0
+    local last_coins_refresh = 0
     local last_layout = 0
+    local last_state = nil
+
+    -- parts we turned non-collidable, so they can be put back exactly as they were
+    local noclipped = {}              -- part.Address -> { part, original CanCollide }
+    local noclipped_char = nil        -- Address of the character those parts belong to
 
     local function draw(kind)
         local new_draw = Drawing.new(kind)
@@ -815,6 +825,26 @@ do
     -- the farm keeps going only while "auto" is ticked and the script is open
     local function running()
         return autoEnabled and uiRunning
+    end
+
+    -- logs only when the farm changes what it is doing
+    local function set_state(s)
+        if s ~= last_state then
+            last_state = s
+            log("auto farm: " .. s)
+        end
+    end
+
+    -- the coin counter's text, or nil if the label is missing/stale
+    local function coin_text()
+        if not coins then
+            return nil
+        end
+        local ok, t = pcall(function() return coins.Text end)
+        if ok and type(t) == "string" then
+            return t
+        end
+        return nil
     end
 
     local status = draw("Text")
@@ -850,8 +880,9 @@ do
         local elapsed = now - start_time
 
         local current = 0
-        if is_valid(coins) then
-            current = tonumber(coins.Text) or 0
+        local t = coin_text()
+        if t then
+            current = tonumber(t) or 0
         end
 
         -- only count increases; a drop means the bag reset for a new round
@@ -888,7 +919,7 @@ do
         collected_label.Position = Vector2.new(size.X / 2, base_y + 60)
     end
 
-    -- looked up now and then instead of every frame
+    -- the current round's map (nil in the lobby), searched for now and then
     local function refresh_map()
         local now = tick()
         if now - last_map_scan < MAP_SCAN_EVERY then
@@ -898,30 +929,42 @@ do
 
         local found = nil
         for _, v in ipairs(workspace:GetChildren()) do
-            if v.Name ~= "Lobby" and v:FindFirstChild("Spawns") then
+            if v.Name ~= "Lobby" and v.Name ~= "RegularLobby"
+                and v:FindFirstChild("Spawns") and v:FindFirstChild("CoinContainer") then
                 found = v
             end
         end
-        if found then
-            local changed = (not is_valid(map)) or found.Address ~= map.Address
-            map = found
-            if changed then
-                skipped = {} -- new round: forget which coins were skipped
-            end
-        end
-    end
 
-    -- only looked up again when the label is gone (e.g. after a respawn)
-    local function refresh_coins()
-        if is_valid(coins) then
+        if not found then
+            map = nil
             return
         end
-        pcall(function()
-            coins = localplayer.PlayerGui.MainGUI.Game.CoinBags.Container.Coin.CurrencyFrame.Icon.Coins
-        end)
+        if (not map) or found.Address ~= map.Address then
+            map = found
+            map_found_at = now
+            seen_valid_coin = false
+            warned_structure = false
+            skipped = {} -- new round: forget which coins were skipped
+            log("auto farm: round found")
+        end
     end
 
-    -- noclip, but only every NOCLIP_EVERY seconds
+    -- looked up again every LABEL_REFRESH seconds, because the GUI is rebuilt between rounds
+    local function refresh_coins()
+        local now = tick()
+        if now - last_coins_refresh < LABEL_REFRESH then
+            return
+        end
+        last_coins_refresh = now
+
+        local label = nil
+        pcall(function()
+            label = localplayer.PlayerGui.MainGUI.Game.CoinBags.Container.SnowToken.CurrencyFrame.Icon.Coins
+        end)
+        coins = label
+    end
+
+    -- noclip while farming (throttled); remembers each part's original CanCollide
     local function noclip()
         local now = tick()
         if now - last_noclip < NOCLIP_EVERY then
@@ -930,13 +973,38 @@ do
         last_noclip = now
 
         local character = localplayer.Character
-        if character then
-            for _, v in ipairs(character:GetChildren()) do
-                if v:IsA("Part") or v:IsA("MeshPart") or v:IsA("BasePart") then
-                    v.CanCollide = false
+        if not character then
+            return
+        end
+        if noclipped_char ~= character.Address then
+            noclipped = {} -- a new character: the old parts are gone
+            noclipped_char = character.Address
+        end
+
+        for _, v in ipairs(character:GetChildren()) do
+            if v:IsA("Part") or v:IsA("MeshPart") or v:IsA("BasePart") then
+                local key = v.Address
+                if not noclipped[key] then
+                    noclipped[key] = { part = v, value = v.CanCollide }
                 end
+                v.CanCollide = false
             end
         end
+    end
+
+    -- put collisions back (lobby, bag full, auto switched off)
+    local function release_noclip()
+        if next(noclipped) == nil then
+            return
+        end
+        for _, info in pairs(noclipped) do
+            pcall(function()
+                if is_valid(info.part) then
+                    info.part.CanCollide = info.value
+                end
+            end)
+        end
+        noclipped = {}
     end
 
     -- nearest coin that is still there and not currently being skipped
@@ -949,8 +1017,10 @@ do
         local now = tick()
         local best = nil
         local best_dist = 1000000000
-        for _, coin in ipairs(container:GetChildren()) do
+        local children = container:GetChildren()
+        for _, coin in ipairs(children) do
             if not coin_gone(coin) then
+                seen_valid_coin = true
                 local retry_at = skipped[coin.Address]
                 if not retry_at or now >= retry_at then
                     local d = (coin.Position - hrp.Position).Magnitude
@@ -961,6 +1031,19 @@ do
                 end
             end
         end
+
+        -- diagnostics: items exist but none look like coins to this script
+        if #children > 0 and not seen_valid_coin and not warned_structure and now - map_found_at > 3 then
+            warned_structure = true
+            local first = children[1]
+            local names = ""
+            for _, c in ipairs(first:GetChildren()) do
+                names = names .. c.Name .. " "
+            end
+            log("auto farm: " .. tostring(#children) .. " items in CoinContainer but none have TouchInterest + CoinVisual. First: "
+                .. first.Name .. " [" .. first.ClassName .. "] children: " .. names)
+        end
+
         return best
     end
 
@@ -1065,40 +1148,51 @@ do
         refresh_map()
         refresh_coins()
         update_stats()
-        noclip()
 
         local character = localplayer.Character
         if not character then
+            set_state("no character")
             status.Text = "Auto Farm Status: Can't find Character"
             return
         end
         local hrp = character:FindFirstChild("HumanoidRootPart")
         if not hrp then
+            set_state("no root part")
             status.Text = "Auto Farm Status: Can't find RootPart"
             return
         end
-        if not is_valid(coins) then
+
+        local text = coin_text()
+        if text == nil then
+            set_state("can't find the coin counter")
             status.Text = "Auto Farm Status: Can't find coin counter"
+            release_noclip()
             return
         end
 
-        if is_valid(map) and coins.Text ~= "50" then
+        if map and is_valid(map) and text ~= "50" then
+            -- in a round with room in the bag: farm
+            noclip()
             local coin = get_closest_coin(hrp)
             if coin then
-                status.Text = "Auto Farming Status: Currently " .. coins.Text .. " Coins"
+                set_state("farming")
+                status.Text = "Auto Farming Status: Currently " .. text .. " Coins"
                 collect(hrp, coin)
             else
+                set_state("waiting for coins")
                 status.Text = "Auto Farm Status: Looking for coins"
-                hrp.Velocity = Vector3.new(0, 0, 0)
                 task.wait(0.1) -- nothing to grab right now, don't rescan every frame
             end
         else
-            if coins.Text == "50" then
+            -- lobby or full bag: hands off, normal movement and collisions
+            release_noclip()
+            if text == "50" then
+                set_state("bag full")
                 status.Text = "Auto Farm Status: Coin Full"
             else
+                set_state("no round (idle)")
                 status.Text = "Auto Farm Status: IDLE"
             end
-            hrp.Velocity = Vector3.new(0, 0, 0)
         end
     end
 
@@ -1108,6 +1202,7 @@ do
         local wasEnabled = false
         while true do
             if shouldStop() then
+                release_noclip()
                 status:Remove()
                 time_label:Remove()
                 rate_label:Remove()
@@ -1123,6 +1218,7 @@ do
                     total_coins = 0
                     last_count = 0
                     last_label_update = 0
+                    last_state = nil
                 end
 
                 local ok, err = pcall(farm_step)
@@ -1132,7 +1228,11 @@ do
                 end
                 task.wait()
             else
-                wasEnabled = false
+                if wasEnabled then
+                    wasEnabled = false
+                    set_state("switched off")
+                end
+                release_noclip()
                 status.Visible = false
                 time_label.Visible = false
                 rate_label.Visible = false
