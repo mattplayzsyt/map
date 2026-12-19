@@ -10,7 +10,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
 local mouse = LocalPlayer:GetMouse()
-warn("updated 4")
+warn("updated 7")
 ------------------------------------------------------------------------
 -- SETTINGS (change these)
 ------------------------------------------------------------------------
@@ -20,9 +20,9 @@ local COIN_OVERRIDE = nil
 
 -- Innocent teleport spot
 local TELEPORT_X = 111
-local TELEPORT_Y = -600
+local TELEPORT_Y = -500
 local TELEPORT_Z = 9074
-local TELEPORT_DELAY =0.5-- seconds to wait before the innocent teleport
+local TELEPORT_DELAY  =0.5 -- seconds to wait before the innocent teleport
 local TELEPORT_ATTEMPTS = 3        -- how many times the innocent tries to teleport
 local TELEPORT_RETRY_WAIT = 1   -- seconds to wait before checking if it worked
 
@@ -30,10 +30,11 @@ local TELEPORT_RETRY_WAIT = 1   -- seconds to wait before checking if it worked
 local KNIFE_KEY = 0x31
 local GUN_KEY = 0x31
 
-local STAB_DISTANCE = 3       -- studs behind the target when stabbing
+local STAB_DISTANCE = 2.5       -- studs behind the target when stabbing
 local SHOOT_DISTANCE = 8      -- studs from the murderer when shooting
 local STAB_WAIT = 0.7         -- seconds to wait after a stab before checking if they died
-local SHOT_WAIT = 0.7         -- seconds between shots
+local STABS_PER_TELEPORT = 3  -- stabs on each player before teleporting to the next one
+local SHOT_WAIT = 0.6         -- seconds between shots
 local MAX_ATTEMPTS_PER_TARGET = 3  -- stabs per player before giving up on them
 local MAX_RUN_SECONDS = 60    -- hard stop for the murderer / sheriff routines
 local FIND_MURDERER_SECONDS = 20   -- how long the sheriff keeps looking for the knife
@@ -320,11 +321,17 @@ local function runMurderer()
 
 					teleportBehind(thrp, STAB_DISTANCE)
 					task.wait(0.1)
-					clickMouse() -- one stab
-					task.wait(STAB_WAIT)
+					for _ = 1, STABS_PER_TELEPORT do
+						clickMouse() -- one stab
+						task.wait(STAB_WAIT)
 
-					if not aliveInfo(plr) then
-						log("killed " .. plr.Name)
+						if not aliveInfo(plr) then
+							log("killed " .. plr.Name)
+							break
+						end
+						if not scriptEnabled or not iAmAlive() then
+							break
+						end
 					end
 				end
 			end
@@ -409,7 +416,7 @@ local function runSheriff()
 		-- 3) shoot
 		if onScreen then
 			mousemoveabs(math.floor(pos.X), math.floor(pos.Y))
-			task.wait(0.5)
+			task.wait(0.05)
 			clickMouse()
 			log("shot at " .. murderer.Name)
 		else
@@ -771,9 +778,9 @@ do
 
     -- tuning
     local HEIGHT_OFFSET = Vector3.new(0, 2, 0)  -- hover this far above a coin on the first try
-    local PICKUP_WAIT = 0.25    -- seconds to stand on a coin so it registers (your ping is added on top)
+    local PICKUP_WAIT = 0.05    -- seconds to stand on a coin so it registers (your ping is added on top)
     local MAX_COIN_TRIES = 3    -- tries per coin before it is skipped for a while
-    local SKIP_SECONDS = 5      -- how long a stubborn coin is skipped
+    local SKIP_SECONDS = 2      -- how long a stubborn coin is skipped
     local NOCLIP_EVERY = 0.15   -- seconds between noclip refreshes
     local MAP_SCAN_EVERY = 1    -- seconds between map searches
     local LABEL_REFRESH = 0.5   -- seconds between coin counter lookups
@@ -1247,7 +1254,7 @@ end
 -- Map voting (your updated script) - runs only while "Map voting" is checked
 ------------------------------------------------------------------------
 do
-    warn("christmas 2026")
+    warn("christmas 2026 maps added")
     local players = game:GetService("Players")
     local localplayer = players.LocalPlayer
 
