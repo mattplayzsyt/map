@@ -10,7 +10,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
 local mouse = LocalPlayer:GetMouse()
-warn("updated 3")
+warn("updated 4")
 ------------------------------------------------------------------------
 -- SETTINGS (change these)
 ------------------------------------------------------------------------
@@ -20,7 +20,7 @@ local COIN_OVERRIDE = nil
 
 -- Innocent teleport spot
 local TELEPORT_X = 111
-local TELEPORT_Y = -500
+local TELEPORT_Y = -600
 local TELEPORT_Z = 9074
 local TELEPORT_DELAY =0.5-- seconds to wait before the innocent teleport
 local TELEPORT_ATTEMPTS = 3        -- how many times the innocent tries to teleport
