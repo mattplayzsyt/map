@@ -30,7 +30,7 @@ local TELEPORT_RETRY_WAIT = 1   -- seconds to wait before checking if it worked
 local KNIFE_KEY = 0x31
 local GUN_KEY = 0x31
 
-local STAB_DISTANCE = 2       -- studs behind the target when stabbing
+local STAB_DISTANCE = 3       -- studs behind the target when stabbing
 local SHOOT_DISTANCE = 8      -- studs from the murderer when shooting
 local STAB_WAIT = 0.7         -- seconds to wait after a stab before checking if they died
 local SHOT_WAIT = 0.7         -- seconds between shots
