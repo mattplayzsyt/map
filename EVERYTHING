@@ -10,7 +10,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
 local mouse = LocalPlayer:GetMouse()
-warn("updated 7")
+warn("updated 8")
 ------------------------------------------------------------------------
 -- SETTINGS (change these)
 ------------------------------------------------------------------------
@@ -20,7 +20,7 @@ local COIN_OVERRIDE = nil
 
 -- Innocent teleport spot
 local TELEPORT_X = 111
-local TELEPORT_Y = -500
+local TELEPORT_Y = -600
 local TELEPORT_Z = 9074
 local TELEPORT_DELAY  =0.5 -- seconds to wait before the innocent teleport
 local TELEPORT_ATTEMPTS = 3        -- how many times the innocent tries to teleport
@@ -778,9 +778,9 @@ do
 
     -- tuning
     local HEIGHT_OFFSET = Vector3.new(0, 2, 0)  -- hover this far above a coin on the first try
-    local PICKUP_WAIT = 0.05    -- seconds to stand on a coin so it registers (your ping is added on top)
+    local PICKUP_WAIT = 0.25    -- seconds to stand on a coin so it registers (your ping is added on top)
     local MAX_COIN_TRIES = 3    -- tries per coin before it is skipped for a while
-    local SKIP_SECONDS = 2      -- how long a stubborn coin is skipped
+    local SKIP_SECONDS = 5      -- how long a stubborn coin is skipped
     local NOCLIP_EVERY = 0.15   -- seconds between noclip refreshes
     local MAP_SCAN_EVERY = 1    -- seconds between map searches
     local LABEL_REFRESH = 0.5   -- seconds between coin counter lookups
@@ -1254,7 +1254,7 @@ end
 -- Map voting (your updated script) - runs only while "Map voting" is checked
 ------------------------------------------------------------------------
 do
-    warn("christmas 2026 maps added")
+    warn("christmas 2026")
     local players = game:GetService("Players")
     local localplayer = players.LocalPlayer
 
@@ -1282,6 +1282,7 @@ do
     local hasTPd = false
     local wasEnabled = false
     local warnedPads = false
+    local loggedNoMatch = false
     local lastMaps = {}
 
     -- the map name on a vote pad (looks on the VotePad itself, then on its Pad part)
@@ -1345,6 +1346,7 @@ do
 
         if mapsChanged then
             hasTPd = false
+            loggedNoMatch = false
             for _, pad in ipairs(pads) do
                 lastMaps[pad] = getText(pad)
             end
@@ -1363,6 +1365,7 @@ do
                                     hrp.Position = pad.Pad.Position + Vector3.new(0, 5, 0)
                                     hrp.Velocity = Vector3.new(0, 0, 0)
                                     hasTPd = true
+                                    log("map voting: went to " .. mapname .. " (" .. pad.Name .. ")")
                                 end
                             end
                         end)
@@ -1370,6 +1373,13 @@ do
                     if hasTPd then break end
                 end
             end
+        end
+
+        if not hasTPd and not loggedNoMatch then
+            loggedNoMatch = true
+            log("map voting: didn't go to a pad - none of (" .. tostring(getText(pads[1])) .. ", "
+                .. tostring(getText(pads[2])) .. ", " .. tostring(getText(pads[3]))
+                .. ") is on your list, or there's no character yet")
         end
     end
 
