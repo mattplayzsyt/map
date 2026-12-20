@@ -10,7 +10,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
 local mouse = LocalPlayer:GetMouse()
-warn("updated 9")
+warn("updated 10")
 ------------------------------------------------------------------------
 -- SETTINGS (change these)
 ------------------------------------------------------------------------
@@ -22,7 +22,7 @@ local COIN_OVERRIDE = nil
 local TELEPORT_X = 111
 local TELEPORT_Y = -600
 local TELEPORT_Z = 9074
-local TELEPORT_DELAY  =0.5 -- seconds to wait before the innocent teleport
+local TELEPORT_DELAY  = 0.5 -- seconds to wait before the innocent teleport
 local TELEPORT_ATTEMPTS = 3        -- how many times the innocent tries to teleport
 local TELEPORT_RETRY_WAIT = 1   -- seconds to wait before checking if it worked
 
@@ -30,9 +30,9 @@ local TELEPORT_RETRY_WAIT = 1   -- seconds to wait before checking if it worked
 local KNIFE_KEY = 0x31
 local GUN_KEY = 0x31
 
-local STAB_DISTANCE = 2.5       -- studs behind the target when stabbing
+local STAB_DISTANCE = 2.3       -- studs behind the target when stabbing
 local SHOOT_DISTANCE = 8      -- studs from the murderer when shooting
-local STAB_WAIT = 0.7         -- seconds to wait after a stab before checking if they died
+local STAB_WAIT = 0.4         -- seconds to wait after a stab before checking if they died
 local STABS_PER_TELEPORT = 3  -- stabs on each player before teleporting to the next one
 local SHOT_WAIT = 0.6         -- seconds between shots
 local MAX_ATTEMPTS_PER_TARGET = 3  -- stabs per player before giving up on them
@@ -781,7 +781,8 @@ do
     local PICKUP_WAIT = 0.25    -- seconds to stand on a coin so it registers (your ping is added on top)
     local MAX_COIN_TRIES = 3    -- tries per coin before it is skipped for a while
     local SKIP_SECONDS = 5      -- how long a stubborn coin is skipped
-    local NOCLIP_EVERY = 0.15   -- seconds between noclip refreshes
+    local PARTS_REFRESH = 1     -- seconds between rebuilding the list of body parts to noclip
+    local COLLECTED_SKIP = 30   -- a coin that raised the bag but is still around is ignored this long
     local MAP_SCAN_EVERY = 1    -- seconds between map searches
     local LABEL_REFRESH = 0.5   -- seconds between coin counter lookups
 
@@ -795,7 +796,8 @@ do
     local warned_structure = false
     local coins = nil                 -- the coin count label
     local skipped = {}                -- coin.Address -> time it may be tried again
-    local last_noclip = 0
+    local last_parts_refresh = 0
+    local noclip_parts = {}           -- the character's parts we keep non-collidable
     local last_map_scan = 0
     local last_coins_refresh = 0
     local last_layout = 0
@@ -850,6 +852,15 @@ do
         local ok, t = pcall(function() return coins.Text end)
         if ok and type(t) == "string" then
             return t
+        end
+        return nil
+    end
+
+    -- the coin counter as a number, or nil
+    local function coin_count()
+        local t = coin_text()
+        if t then
+            return tonumber(t)
         end
         return nil
     end
@@ -971,32 +982,38 @@ do
         coins = label
     end
 
-    -- noclip while farming (throttled); remembers each part's original CanCollide
+    -- noclip while farming: the body-part list is rebuilt once a second, but CanCollide is switched
+    -- off on every call (the game turns it back on every physics step); original values are remembered
     local function noclip()
-        local now = tick()
-        if now - last_noclip < NOCLIP_EVERY then
-            return
-        end
-        last_noclip = now
-
         local character = localplayer.Character
         if not character then
             return
         end
-        if noclipped_char ~= character.Address then
-            noclipped = {} -- a new character: the old parts are gone
-            noclipped_char = character.Address
-        end
 
-        for _, v in ipairs(character:GetChildren()) do
-            if v:IsA("Part") or v:IsA("MeshPart") or v:IsA("BasePart") then
-                local key = v.Address
-                if not noclipped[key] then
-                    noclipped[key] = { part = v, value = v.CanCollide }
+        local now = tick()
+        if noclipped_char ~= character.Address or now - last_parts_refresh > PARTS_REFRESH then
+            if noclipped_char ~= character.Address then
+                noclipped = {} -- a new character: the old parts are gone
+                noclipped_char = character.Address
+            end
+            last_parts_refresh = now
+            noclip_parts = {}
+            for _, v in ipairs(character:GetChildren()) do
+                if v:IsA("Part") or v:IsA("MeshPart") or v:IsA("BasePart") then
+                    local key = v.Address
+                    if not noclipped[key] then
+                        noclipped[key] = { part = v, value = v.CanCollide }
+                    end
+                    noclip_parts[#noclip_parts + 1] = v
                 end
-                v.CanCollide = false
             end
         end
+
+        pcall(function()
+            for _, part in ipairs(noclip_parts) do
+                part.CanCollide = false
+            end
+        end)
     end
 
     -- put collisions back (lobby, bag full, auto switched off)
@@ -1012,6 +1029,8 @@ do
             end)
         end
         noclipped = {}
+        noclip_parts = {}
+        last_parts_refresh = 0
     end
 
     -- nearest coin that is still there and not currently being skipped
@@ -1089,13 +1108,14 @@ do
         return true
     end
 
-    -- stand on the coin until it registers (or the wait runs out)
+    -- stand on the coin until it registers (the coin disappears, or the bag count goes up)
     local function wait_for_pickup(hrp, coin, offset)
         local ok, ping = pcall(GetPingValue)
         if not ok or type(ping) ~= "number" then
             ping = 0
         end
         local limit = PICKUP_WAIT + ping / 1000
+        local before = coin_count()
         local started = tick()
 
         while tick() - started < limit do
@@ -1103,6 +1123,10 @@ do
                 return false
             end
             if coin_gone(coin) then
+                return true
+            end
+            local now_count = coin_count()
+            if before and now_count and now_count > before then
                 return true
             end
             hrp.Position = coin.Position + offset
@@ -1131,6 +1155,10 @@ do
                 return
             end
             if wait_for_pickup(hrp, coin, offset) then
+                if not coin_gone(coin) then
+                    -- the bag went up but the coin is still there: don't go back for it
+                    skipped[coin.Address] = tick() + COLLECTED_SKIP
+                end
                 return
             end
         end
