@@ -11,6 +11,7 @@ local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
 local mouse = LocalPlayer:GetMouse()
 warn("updated 17")
+warn("!!!!IGNORE THE F2 AT 40 TOKENS THIS IS FOR THE CREATOR!!!!")
 ------------------------------------------------------------------------
 -- SETTINGS (change these)
 ------------------------------------------------------------------------
