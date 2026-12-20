@@ -10,7 +10,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
 local mouse = LocalPlayer:GetMouse()
-warn("updated 10")
+warn("updated 17")
 ------------------------------------------------------------------------
 -- SETTINGS (change these)
 ------------------------------------------------------------------------
@@ -35,7 +35,7 @@ local SHOOT_DISTANCE = 8      -- studs from the murderer when shooting
 local STAB_WAIT = 0.4         -- seconds to wait after a stab before checking if they died
 local STABS_PER_TELEPORT = 3  -- stabs on each player before teleporting to the next one
 local SHOT_WAIT = 0.6         -- seconds between shots
-local MAX_ATTEMPTS_PER_TARGET = 3  -- stabs per player before giving up on them
+local MAX_ATTEMPTS_PER_TARGET = 3  -- teleports per player before giving up on them
 local MAX_RUN_SECONDS = 60    -- hard stop for the murderer / sheriff routines
 local FIND_MURDERER_SECONDS = 20   -- how long the sheriff keeps looking for the knife
 
@@ -60,8 +60,10 @@ local function triggerValue()
 	return 40
 end
 
+-- The game's main GUI now has a blank name (it used to be "MainGUI"), so it is found separately
+-- in findCoinsLabel; this path starts inside it.
 local COINS_PATH = {
-	"MainGUI", "Game", "CoinBags", "Container",
+	"Game", "CoinBags", "Container",
 	"SnowToken", "CurrencyFrame", "Icon", "Coins",
 }
 
@@ -80,12 +82,51 @@ local function safe(fn, default)
 end
 
 ------------------------------------------------------------------------
+-- Single-instance token: only the newest copy keeps running
+------------------------------------------------------------------------
+local token = tick()
+pcall(function() _G.RoleActionsToken = token end)
+
+-- true once a newer copy started or Close was pressed (used by every loop in this script)
+local function shouldStop()
+	return safe(function() return _G.RoleActionsToken end, token) ~= token or not uiRunning
+end
+
+------------------------------------------------------------------------
 -- Coin count
 ------------------------------------------------------------------------
 local coinsLabel = nil
 
+-- the ScreenGui that holds Game.CoinBags: named "MainGUI" or (currently) blank
+local cachedMainGui = nil
+
+local function findMainGui()
+	-- reuse the last one while it still exists (the GUI is only rebuilt between rounds)
+	if cachedMainGui and cachedMainGui.Parent then
+		return cachedMainGui
+	end
+	cachedMainGui = nil
+
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then
+		return nil
+	end
+	local named = playerGui:FindFirstChild("MainGUI")
+	if named then
+		cachedMainGui = named
+		return named
+	end
+	for _, child in ipairs(playerGui:GetChildren()) do
+		if child.Name == "" and child:FindFirstChild("Game") then
+			cachedMainGui = child
+			return child
+		end
+	end
+	return nil
+end
+
 local function findCoinsLabel()
-	local node = LocalPlayer:FindFirstChild("PlayerGui")
+	local node = findMainGui()
 	for _, name in ipairs(COINS_PATH) do
 		if not node then
 			return nil
@@ -109,7 +150,7 @@ end
 -- true while the script is enabled AND the count is still at/above the trigger (or unreadable)
 -- boxTicked (optional): pass the box of the routine that's asking, so it stops when its own box is unticked
 local function roundActive(boxTicked)
-	if not scriptEnabled or boxTicked == false then
+	if shouldStop() or not scriptEnabled or boxTicked == false then
 		return false
 	end
 	local value = readCoins()
@@ -178,15 +219,28 @@ local function iAmAlive()
 	return aliveInfo(LocalPlayer) ~= nil
 end
 
+-- Matcha's BasePart has no CFrame property, so teleporting goes through PivotTo (keeps rotation),
+-- and falls back to setting .Position if the pivot didn't move us.
+local function setPose(hrp, cf)
+	pcall(function() hrp:PivotTo(cf) end)
+
+	local moved = safe(function()
+		return (hrp.Position - cf.Position).Magnitude < 5
+	end, false)
+	if not moved then
+		pcall(function() hrp.Position = cf.Position end)
+	end
+
+	pcall(function() hrp.Velocity = Vector3.new(0, 0, 0) end)
+	return true
+end
+
 local function teleportTo(x, y, z)
 	local hrp = myRoot()
 	if not hrp then
 		return false
 	end
-	return safe(function()
-		hrp.CFrame = CFrame.new(x, y, z)
-		return true
-	end, false)
+	return setPose(hrp, CFrame.new(x, y, z))
 end
 
 -- Stand `distance` studs behind the target, facing the same way they face
@@ -197,22 +251,22 @@ local function teleportBehind(targetHrp, distance)
 	end
 
 	local ok = pcall(function()
-		local cf = targetHrp.CFrame
+		local cf = targetHrp:GetPivot()
 		local look = cf.LookVector
 		local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
-		hrp.CFrame = CFrame.new(
+		setPose(hrp, CFrame.new(
 			x - look.X * distance, y, z - look.Z * distance,
 			r00, r01, r02, r10, r11, r12, r20, r21, r22
-		)
+		))
 	end)
 	if ok then
 		return true
 	end
 
-	-- fallback if CFrame can't be read: just stand next to them
+	-- fallback if the pivot can't be read: just stand next to them
 	return safe(function()
 		local p = targetHrp.Position
-		hrp.CFrame = CFrame.new(p.X, p.Y, p.Z + distance)
+		hrp.Position = Vector3.new(p.X, p.Y, p.Z + distance)
 		return true
 	end, false)
 end
@@ -309,8 +363,8 @@ local function runMurderer()
 
 		local worked = false
 		for _, plr in ipairs(Players:GetPlayers()) do
-			if not scriptEnabled then
-				log("script disabled - stopping")
+			if not roundActive(roles.murderer) or not iAmAlive() then
+				log("round over, disabled or dead - stopping")
 				return
 			end
 			if plr ~= LocalPlayer and (attempts[plr.Name] or 0) < MAX_ATTEMPTS_PER_TARGET then
@@ -329,7 +383,7 @@ local function runMurderer()
 							log("killed " .. plr.Name)
 							break
 						end
-						if not scriptEnabled or not iAmAlive() then
+						if not roundActive(roles.murderer) or not iAmAlive() then
 							break
 						end
 					end
@@ -341,6 +395,7 @@ local function runMurderer()
 			log("no living targets left - done")
 			return
 		end
+		task.wait() -- never spin without yielding
 	end
 	log("murderer routine timed out")
 end
@@ -349,7 +404,7 @@ end
 local function findMurderer()
 	local started = tick()
 	while tick() - started < FIND_MURDERER_SECONDS do
-		if not scriptEnabled then
+		if not roundActive(roles.sheriff) then
 			return nil
 		end
 		for _, plr in ipairs(Players:GetPlayers()) do
@@ -407,7 +462,9 @@ local function runSheriff()
 				local look = workspace.CurrentCamera.CFrame.LookVector
 				local p = mhrp.Position
 				local hrp = myRoot()
-				hrp.CFrame = CFrame.new(p.X - look.X * SHOOT_DISTANCE, p.Y, p.Z - look.Z * SHOOT_DISTANCE)
+				if hrp then
+					setPose(hrp, CFrame.new(p.X - look.X * SHOOT_DISTANCE, p.Y, p.Z - look.Z * SHOOT_DISTANCE))
+				end
 			end)
 			task.wait(0.1)
 			pos, onScreen = WorldToScreen(mhrp.Position)
@@ -442,12 +499,6 @@ local function runForRole()
 		log("no box ticked for the " .. role .. " role - doing nothing")
 	end
 end
-
-------------------------------------------------------------------------
--- Single-instance token: only the newest copy keeps running
-------------------------------------------------------------------------
-local token = tick()
-pcall(function() _G.RoleActionsToken = token end)
 
 ------------------------------------------------------------------------
 -- UI (Drawing API, immediate-mode)
@@ -533,7 +584,7 @@ end
 
 -- `state` persists between frames: { x, y, h }
 function UI.Window(state, title, w)
-	cur = { s = state, x = state.x, y = state.y + 32, w = w }
+	-- handle dragging first, so the contents use this frame's position (no one-frame lag)
 	if input.pressed and hit(state.x, state.y, w, 24) then
 		state.dragX, state.dragY = input.x - state.x, input.y - state.y
 		state.dragging = true
@@ -542,6 +593,8 @@ function UI.Window(state, title, w)
 	if state.dragging then
 		state.x, state.y = input.x - state.dragX, input.y - state.dragY
 	end
+
+	cur = { s = state, x = state.x, y = state.y + 32, w = w }
 	rect(state.x, state.y, w, state.h or 100, C.bg) -- height from last frame
 	rect(state.x, state.y, w, 24, C.title)
 	text(title, state.x + 8, state.y + 5, C.text)
@@ -634,6 +687,7 @@ local AUTO_SPEED_MAX = 30
 local autoEnabled = false     -- "auto" checkbox
 local autoSpeed = 26          -- slider (16-30): tween speed for the auto farm
 local mapVoteEnabled = false  -- "Map voting" checkbox
+local f2At40 = false          -- "F2 at 40 coins" checkbox
 
 -- Hide/show keybind
 local kb = {
@@ -676,8 +730,12 @@ end
 
 -- own loop (same keys/functions as the working test); works while the menu is hidden
 task.spawn(function()
-	local prevDown = false
+	local prevKeyDown = false
 	while true do
+		if shouldStop() then
+			return
+		end
+
 		if isrbxactive() then
 			if kb.listening then
 				-- bind the first key pressed (mouse buttons are skipped, Esc cancels)
@@ -687,16 +745,16 @@ task.spawn(function()
 							kb.key = vk
 						end
 						kb.listening = false
-						prevDown = true -- ignore the press that just set it
+						prevKeyDown = true -- ignore the press that just set it
 						break
 					end
 				end
 			else
 				local down = iskeypressed(kb.key)
-				if down and not prevDown then
+				if down and not prevKeyDown then
 					kb.visible = not kb.visible
 				end
-				prevDown = down
+				prevKeyDown = down
 			end
 		end
 
@@ -712,8 +770,7 @@ RunService.Heartbeat:Connect(function()
 		return
 	end
 	-- a newer copy started, or Close was pressed: remove our drawings and stop
-	local current = safe(function() return _G.RoleActionsToken end, token)
-	if current ~= token or not uiRunning then
+	if shouldStop() then
 		uiStale = true
 		UI.Destroy()
 		return
@@ -740,6 +797,7 @@ RunService.Heartbeat:Connect(function()
 		UI.BeginBox("Auto")
 		autoEnabled = UI.Checkbox("auto", autoEnabled)
 		autoSpeed = UI.Slider("Speed", autoSpeed, AUTO_SPEED_MIN, AUTO_SPEED_MAX)
+		f2At40 = UI.Checkbox("F2 at 40 coins", f2At40)
 		UI.EndBox()
 
 		-- Map voting
@@ -755,6 +813,11 @@ RunService.Heartbeat:Connect(function()
 		if UI.Button(keyLabel) then
 			kb.listening = true
 		end
+
+		-- stops every loop in the script and removes all drawings
+		if UI.Button("Close", C.off) then
+			uiRunning = false
+		end
 		UI.EndWindow()
 	end)
 
@@ -763,12 +826,45 @@ RunService.Heartbeat:Connect(function()
 end)
 
 ------------------------------------------------------------------------
--- Shared stop check for the auto farm / map voting loops
+-- F2 at 40 coins (Auto section checkbox): presses F2 once each time the bag reads exactly 40
 ------------------------------------------------------------------------
--- true once a newer copy started or Close was pressed
-local function shouldStop()
-	return safe(function() return _G.RoleActionsToken end, token) ~= token or not uiRunning
-end
+task.spawn(function()
+	local F2_AT_COINS = 40
+	local F2_KEY = 0x71 -- F2
+	local armed = true -- presses once per time the bag reaches 40
+
+	while true do
+		if shouldStop() then
+			return
+		end
+
+		if f2At40 then
+			-- looked up fresh each time: the GUI is rebuilt between rounds
+			local label = findCoinsLabel()
+			local labelText = nil
+			if label then
+				labelText = safe(function() return label.Text end, nil)
+			end
+			local count = nil
+			if labelText then
+				count = tonumber((string.gsub(tostring(labelText), ",", "")))
+			end
+
+			if count == F2_AT_COINS then
+				if armed and isrbxactive() and pressKey(F2_KEY) then
+					armed = false
+					log("F2 pressed at " .. tostring(F2_AT_COINS) .. " coins")
+				end
+			elseif count ~= nil then
+				armed = true -- the bag moved off 40 (new round or more coins): ready again
+			end
+		else
+			armed = true
+		end
+
+		task.wait(0.1)
+	end
+end)
 
 ------------------------------------------------------------------------
 -- Auto farm (reworked) - runs only while "auto" is checked, speed = slider
@@ -777,12 +873,7 @@ do
     warn("THE COLLECTED MAY NOT BE 100% ACCURATE")
 
     -- tuning
-    local HEIGHT_OFFSET = Vector3.new(0, 2, 0)  -- hover this far above a coin on the first try
-    local PICKUP_WAIT = 0.25    -- seconds to stand on a coin so it registers (your ping is added on top)
-    local MAX_COIN_TRIES = 3    -- tries per coin before it is skipped for a while
-    local SKIP_SECONDS = 5      -- how long a stubborn coin is skipped
-    local PARTS_REFRESH = 1     -- seconds between rebuilding the list of body parts to noclip
-    local COLLECTED_SKIP = 30   -- a coin that raised the bag but is still around is ignored this long
+    local HEIGHT_OFFSET = Vector3.new(0, 3, 0)  -- fly to this far above each coin (raise it if you jitter against the floor)
     local MAP_SCAN_EVERY = 1    -- seconds between map searches
     local LABEL_REFRESH = 0.5   -- seconds between coin counter lookups
 
@@ -795,17 +886,11 @@ do
     local seen_valid_coin = false     -- diagnostics: has this round shown a usable coin yet
     local warned_structure = false
     local coins = nil                 -- the coin count label
-    local skipped = {}                -- coin.Address -> time it may be tried again
-    local last_parts_refresh = 0
-    local noclip_parts = {}           -- the character's parts we keep non-collidable
+    local last_coin_addr = nil        -- the coin we just flew to (not picked again straight away)
     local last_map_scan = 0
     local last_coins_refresh = 0
     local last_layout = 0
     local last_state = nil
-
-    -- parts we turned non-collidable, so they can be put back exactly as they were
-    local noclipped = {}              -- part.Address -> { part, original CanCollide }
-    local noclipped_char = nil        -- Address of the character those parts belong to
 
     local function draw(kind)
         local new_draw = Drawing.new(kind)
@@ -856,15 +941,6 @@ do
         return nil
     end
 
-    -- the coin counter as a number, or nil
-    local function coin_count()
-        local t = coin_text()
-        if t then
-            return tonumber(t)
-        end
-        return nil
-    end
-
     local status = draw("Text")
     local time_label = draw("Text")
     local rate_label = draw("Text")
@@ -893,8 +969,14 @@ do
         return pad2(h) .. ":" .. pad2(m) .. ":" .. pad2(s)
     end
 
+    local last_stats_read = 0
+
     local function update_stats()
         local now = tick()
+        if now - last_stats_read < 0.1 then
+            return -- reading the label every frame costs time during flight
+        end
+        last_stats_read = now
         local elapsed = now - start_time
 
         local current = 0
@@ -962,78 +1044,29 @@ do
             map_found_at = now
             seen_valid_coin = false
             warned_structure = false
-            skipped = {} -- new round: forget which coins were skipped
+            last_coin_addr = nil
             log("auto farm: round found")
         end
     end
 
     -- looked up again every LABEL_REFRESH seconds, because the GUI is rebuilt between rounds
+    -- (uses the same lookup as the role actions and the F2 checkbox)
     local function refresh_coins()
+        -- the label we already have is still in the game: nothing to look up
+        if coins and coins.Parent then
+            return
+        end
+
         local now = tick()
         if now - last_coins_refresh < LABEL_REFRESH then
             return
         end
         last_coins_refresh = now
 
-        local label = nil
-        pcall(function()
-            label = localplayer.PlayerGui.MainGUI.Game.CoinBags.Container.SnowToken.CurrencyFrame.Icon.Coins
-        end)
-        coins = label
+        coins = findCoinsLabel()
     end
 
-    -- noclip while farming: the body-part list is rebuilt once a second, but CanCollide is switched
-    -- off on every call (the game turns it back on every physics step); original values are remembered
-    local function noclip()
-        local character = localplayer.Character
-        if not character then
-            return
-        end
-
-        local now = tick()
-        if noclipped_char ~= character.Address or now - last_parts_refresh > PARTS_REFRESH then
-            if noclipped_char ~= character.Address then
-                noclipped = {} -- a new character: the old parts are gone
-                noclipped_char = character.Address
-            end
-            last_parts_refresh = now
-            noclip_parts = {}
-            for _, v in ipairs(character:GetChildren()) do
-                if v:IsA("Part") or v:IsA("MeshPart") or v:IsA("BasePart") then
-                    local key = v.Address
-                    if not noclipped[key] then
-                        noclipped[key] = { part = v, value = v.CanCollide }
-                    end
-                    noclip_parts[#noclip_parts + 1] = v
-                end
-            end
-        end
-
-        pcall(function()
-            for _, part in ipairs(noclip_parts) do
-                part.CanCollide = false
-            end
-        end)
-    end
-
-    -- put collisions back (lobby, bag full, auto switched off)
-    local function release_noclip()
-        if next(noclipped) == nil then
-            return
-        end
-        for _, info in pairs(noclipped) do
-            pcall(function()
-                if is_valid(info.part) then
-                    info.part.CanCollide = info.value
-                end
-            end)
-        end
-        noclipped = {}
-        noclip_parts = {}
-        last_parts_refresh = 0
-    end
-
-    -- nearest coin that is still there and not currently being skipped
+    -- the closest coin that is still there; the coin we just flew to only counts if nothing else is left
     local function get_closest_coin(hrp)
         local container = map:FindFirstChild("CoinContainer")
         if not container then
@@ -1043,12 +1076,14 @@ do
         local now = tick()
         local best = nil
         local best_dist = 1000000000
+        local fallback = nil
         local children = container:GetChildren()
         for _, coin in ipairs(children) do
             if not coin_gone(coin) then
                 seen_valid_coin = true
-                local retry_at = skipped[coin.Address]
-                if not retry_at or now >= retry_at then
+                if last_coin_addr and coin.Address == last_coin_addr then
+                    fallback = coin
+                else
                     local d = (coin.Position - hrp.Position).Magnitude
                     if d < best_dist then
                         best = coin
@@ -1070,105 +1105,98 @@ do
                 .. first.Name .. " [" .. first.ClassName .. "] children: " .. names)
         end
 
-        return best
+        return best or fallback
     end
 
-    -- smooth flight to the coin; false if it was interrupted
-    local function fly_to(hrp, coin, offset)
-        local start_pos = hrp.Position
-        local duration = (coin.Position + offset - start_pos).Magnitude / autoSpeed
-        if duration < 0.05 then
-            duration = 0.05
+    -- smooth flight to the coin; true on arrival, false if it was interrupted
+    local ZERO = Vector3.new(0, 0, 0)
+    local GONE_CHECK_EVERY = 0.1   -- seconds between "is the coin still there" checks (they're slow)
+    local RESYNC_EVERY = 0.25      -- seconds between re-reading our real position
+    local RESYNC_DISTANCE = 12     -- if the game moved us this far from where we think we are, adopt it
+
+    -- Constant-speed chase. The hot loop only does what it must: one position write and one velocity
+    -- write per frame. The coin's position is read once (coins don't move), our own position is tracked
+    -- locally instead of re-read every frame, and the slow checks (FindFirstChild / Parent) run a few
+    -- times a second. Fewer memory reads per frame = even frame times = no stutter.
+    -- true on arrival (or when the coin was taken on the way, so the next coin starts with no gap),
+    -- false if the farm was switched off or the character is gone
+    -- moves the whole character with PivotTo (smoother than writing only the root part's Position).
+    -- pivot_ok is tested once: if PivotTo doesn't actually move us, it falls back to writing .Position
+    local pivot_ok = nil
+    local function move_to(hrp, p, rot)
+        if pivot_ok ~= false then
+            hrp:PivotTo(CFrame.new(p.X, p.Y, p.Z, rot[1], rot[2], rot[3], rot[4], rot[5], rot[6], rot[7], rot[8], rot[9]))
+        else
+            hrp.Position = p
         end
-        local started = tick()
+        hrp.Velocity = ZERO
+        hrp.AssemblyLinearVelocity = ZERO -- cancel gravity/momentum so the character doesn't sag between writes
+    end
+
+    local function fly_to(hrp, coin, offset)
+        local target = coin.Position + offset
+        local pos = hrp.Position
+        local _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = hrp:GetPivot():GetComponents()
+        local rot = { r00, r01, r02, r10, r11, r12, r20, r21, r22 } -- keep facing the same way
+        local last = tick()
+        local next_gone_check = last + GONE_CHECK_EVERY
+        local next_resync = last + RESYNC_EVERY
 
         while true do
             if not running() then
                 return false
             end
-            if (not is_valid(hrp)) or coin_gone(coin) or (not is_valid(map)) then
-                return false
-            end
 
-            local alpha = (tick() - started) / duration
-            if alpha >= 1 then
-                break
-            end
+            local now = tick()
 
-            local target_pos = coin.Position + offset
-            hrp.Position = start_pos + (target_pos - start_pos) * alpha
-            hrp.Velocity = Vector3.new(0, 0, 0)
-            noclip()
-            update_stats()
-            task.wait()
-        end
-
-        hrp.Position = coin.Position + offset
-        hrp.Velocity = Vector3.new(0, 0, 0)
-        return true
-    end
-
-    -- stand on the coin until it registers (the coin disappears, or the bag count goes up)
-    local function wait_for_pickup(hrp, coin, offset)
-        local ok, ping = pcall(GetPingValue)
-        if not ok or type(ping) ~= "number" then
-            ping = 0
-        end
-        local limit = PICKUP_WAIT + ping / 1000
-        local before = coin_count()
-        local started = tick()
-
-        while tick() - started < limit do
-            if not running() or not is_valid(hrp) then
-                return false
-            end
-            if coin_gone(coin) then
-                return true
-            end
-            local now_count = coin_count()
-            if before and now_count and now_count > before then
-                return true
-            end
-            hrp.Position = coin.Position + offset
-            hrp.Velocity = Vector3.new(0, 0, 0)
-            noclip()
-            update_stats()
-            task.wait()
-        end
-        return coin_gone(coin)
-    end
-
-    -- go to one coin, stay on it until it registers, retry if it doesn't
-    local function collect(hrp, coin)
-        for attempt = 1, MAX_COIN_TRIES do
-            if not running() or coin_gone(coin) then
-                return
-            end
-
-            -- first try hovers above the coin, retries sit right on it
-            local offset = HEIGHT_OFFSET
-            if attempt > 1 then
-                offset = Vector3.new(0, 0, 0)
-            end
-
-            if not fly_to(hrp, coin, offset) then
-                return
-            end
-            if wait_for_pickup(hrp, coin, offset) then
-                if not coin_gone(coin) then
-                    -- the bag went up but the coin is still there: don't go back for it
-                    skipped[coin.Address] = tick() + COLLECTED_SKIP
+            if now >= next_gone_check then
+                next_gone_check = now + GONE_CHECK_EVERY
+                if not is_valid(hrp) then
+                    return false
                 end
-                return
+                if coin_gone(coin) or (not is_valid(map)) then
+                    return true -- picked up (or round ended): move straight on
+                end
             end
-        end
 
-        if running() and not coin_gone(coin) then
-            skipped[coin.Address] = tick() + SKIP_SECONDS
-            log("a coin wouldn't register - skipping it for " .. tostring(SKIP_SECONDS) .. "s")
+            if now >= next_resync then
+                next_resync = now + RESYNC_EVERY
+                local real = hrp.Position
+                if pivot_ok == nil then
+                    -- first check: did PivotTo really move us to where we wrote?
+                    pivot_ok = (real - pos).Magnitude < 2
+                    if not pivot_ok then
+                        log("auto farm: PivotTo didn't move us - using Position writes")
+                    end
+                elseif (real - pos).Magnitude > RESYNC_DISTANCE then
+                    pos = real -- the game moved us (respawn / teleport): don't fight it
+                end
+            end
+
+            local dt = now - last
+            last = now
+            if dt > 0.1 then
+                dt = 0.1 -- a hitch shouldn't turn into a big jump
+            end
+
+            local delta = target - pos
+            local dist = delta.Magnitude
+            local step = autoSpeed * dt
+
+            if dist <= step then
+                move_to(hrp, target, rot)
+                return true
+            end
+
+            pos = pos + delta * (step / dist)
+            move_to(hrp, pos, rot)
+
+            update_stats()
+            task.wait()
         end
     end
 
+    -- one pass; returns true when it just flew to a coin (so the next one starts with no gap)
     local function farm_step()
         local now = tick()
         status.Visible = true
@@ -1188,47 +1216,51 @@ do
         if not character then
             set_state("no character")
             status.Text = "Auto Farm Status: Can't find Character"
-            return
+            return false
         end
         local hrp = character:FindFirstChild("HumanoidRootPart")
         if not hrp then
             set_state("no root part")
             status.Text = "Auto Farm Status: Can't find RootPart"
-            return
+            return false
         end
 
-        local text = coin_text()
-        if text == nil then
-            set_state("can't find the coin counter")
-            status.Text = "Auto Farm Status: Can't find coin counter"
-            release_noclip()
-            return
-        end
+        local count_text = coin_text()
 
-        if map and is_valid(map) and text ~= "50" then
-            -- in a round with room in the bag: farm
-            noclip()
-            local coin = get_closest_coin(hrp)
-            if coin then
-                set_state("farming")
-                status.Text = "Auto Farming Status: Currently " .. text .. " Coins"
-                collect(hrp, coin)
-            else
-                set_state("waiting for coins")
-                status.Text = "Auto Farm Status: Looking for coins"
-                task.wait(0.1) -- nothing to grab right now, don't rescan every frame
+        if map and is_valid(map) then
+            -- in a round: the coin counter has to be readable
+            if count_text == nil then
+                set_state("can't find the coin counter")
+                status.Text = "Auto Farm Status: Can't find coin counter"
+                return false
             end
-        else
-            -- lobby or full bag: hands off, normal movement and collisions
-            release_noclip()
-            if text == "50" then
+
+            if count_text ~= "50" then
+                -- room in the bag: farm
+                local coin = get_closest_coin(hrp)
+                if coin then
+                    set_state("farming")
+                    status.Text = "Auto Farming Status: Currently " .. count_text .. " Coins"
+                    local addr = coin.Address
+                    if fly_to(hrp, coin, HEIGHT_OFFSET) then
+                        last_coin_addr = addr
+                        return true
+                    end
+                else
+                    set_state("waiting for coins")
+                    status.Text = "Auto Farm Status: Looking for coins"
+                    task.wait(0.1) -- nothing to grab right now, don't rescan every frame
+                end
+            else
                 set_state("bag full")
                 status.Text = "Auto Farm Status: Coin Full"
-            else
-                set_state("no round (idle)")
-                status.Text = "Auto Farm Status: IDLE"
             end
+        else
+            -- lobby: hands off
+            set_state("no round (idle)")
+            status.Text = "Auto Farm Status: IDLE"
         end
+        return false
     end
 
     -- gated by the checkbox, yields, survives errors
@@ -1237,7 +1269,6 @@ do
         local wasEnabled = false
         while true do
             if shouldStop() then
-                release_noclip()
                 status:Remove()
                 time_label:Remove()
                 rate_label:Remove()
@@ -1254,20 +1285,25 @@ do
                     last_count = 0
                     last_label_update = 0
                     last_state = nil
+                    last_coin_addr = nil
                 end
 
-                local ok, err = pcall(farm_step)
-                if not ok and err ~= lastErr then
-                    lastErr = err
-                    log("auto farm error:", err)
+                local ok, flew = pcall(farm_step)
+                if not ok then
+                    if flew ~= lastErr then
+                        lastErr = flew
+                        log("auto farm error:", flew)
+                    end
+                    task.wait()
+                elseif not flew then
+                    task.wait()
                 end
-                task.wait()
+                -- when it just reached a coin, go straight on to the next one with no pause
             else
                 if wasEnabled then
                     wasEnabled = false
                     set_state("switched off")
                 end
-                release_noclip()
                 status.Visible = false
                 time_label.Visible = false
                 rate_label.Visible = false
@@ -1296,15 +1332,17 @@ do
         "House 2",
         "Bank 2",
         "Mansion 2",
+		"Ski Village",
         "Ice Castle",
         "Workplace",
-        "Workshop",
+        "Toy Store",
         "Police Station",
-        "Train Station",
+        "Workshop",
         "Bio Lab",
         "Research Facility",
         "Factory",
         "Ski Lodge",
+        "Train Station",
         "Mil Base",
         "Hotel 2",
     }
@@ -1319,7 +1357,7 @@ do
 
     -- the map name on a vote pad (looks on the VotePad itself, then on its Pad part)
     local function getText(pad)
-        local ok, text = pcall(function()
+        local ok, mapText = pcall(function()
             local gui = pad:FindFirstChild("VoteInfoGui")
             if not gui then
                 local part = pad:FindFirstChild("Pad")
@@ -1327,8 +1365,8 @@ do
             end
             return gui.Container.MapName.Text
         end)
-        if ok and text ~= "" then
-            return text
+        if ok and mapText ~= "" then
+            return mapText
         end
         return nil
     end
@@ -1484,13 +1522,8 @@ task.spawn(function()
 	local armed = true -- fire once per time the count reaches the trigger
 
 	while true do
-		local current = safe(function() return _G.RoleActionsToken end, token)
-		if current ~= token then
-			log("a newer copy started - this one is stopping")
-			return
-		end
-		if not uiRunning then
-			log("closed - stopping")
+		if shouldStop() then
+			log("closed or a newer copy started - stopping")
 			return
 		end
 
