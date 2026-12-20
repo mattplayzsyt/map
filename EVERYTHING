@@ -10,7 +10,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
 local mouse = LocalPlayer:GetMouse()
-warn("updated 8")
+warn("updated 9")
 ------------------------------------------------------------------------
 -- SETTINGS (change these)
 ------------------------------------------------------------------------
@@ -32,7 +32,7 @@ local GUN_KEY = 0x31
 
 local STAB_DISTANCE = 2.5       -- studs behind the target when stabbing
 local SHOOT_DISTANCE = 8      -- studs from the murderer when shooting
-local STAB_WAIT = 0.4         -- seconds to wait after a stab before checking if they died
+local STAB_WAIT = 0.7         -- seconds to wait after a stab before checking if they died
 local STABS_PER_TELEPORT = 3  -- stabs on each player before teleporting to the next one
 local SHOT_WAIT = 0.6         -- seconds between shots
 local MAX_ATTEMPTS_PER_TARGET = 3  -- stabs per player before giving up on them
@@ -1258,6 +1258,9 @@ do
     local players = game:GetService("Players")
     local localplayer = players.LocalPlayer
 
+    local VOTE_ATTEMPTS = 3       -- how many times to try teleporting onto the pad
+    local VOTE_RETRY_WAIT = 1     -- seconds to wait after a teleport before checking you're on the pad
+
     local priority = {
         "Hospital 3",
         "Office 3",
@@ -1279,7 +1282,8 @@ do
     }
 
     local pads = nil
-    local hasTPd = false
+    local hasTPd = false          -- true once we're on the pad (or gave up) for the current maps
+    local voteAttempts = 0        -- teleports tried for the current maps
     local wasEnabled = false
     local warnedPads = false
     local loggedNoMatch = false
@@ -1335,7 +1339,24 @@ do
         return found
     end
 
-    -- one pass of your original loop body
+    -- the best pad on your list right now (first map in the list that is on a pad)
+    local function findTargetPad()
+        for _, mapname in ipairs(priority) do
+            for _, pad in ipairs(pads) do
+                if getText(pad) == mapname then
+                    return pad, mapname
+                end
+            end
+        end
+        return nil, nil
+    end
+
+    local function myRootPart()
+        local character = localplayer.Character
+        return character and character:FindFirstChild("HumanoidRootPart")
+    end
+
+    -- one pass: teleport onto the pad, check we're there, retry up to VOTE_ATTEMPTS times
     local function voteStep()
         local mapsChanged = false
         for _, pad in ipairs(pads) do
@@ -1346,44 +1367,53 @@ do
 
         if mapsChanged then
             hasTPd = false
+            voteAttempts = 0
             loggedNoMatch = false
             for _, pad in ipairs(pads) do
                 lastMaps[pad] = getText(pad)
             end
         end
 
-        if not hasTPd then
-            for _, mapname in ipairs(priority) do
-                if hasTPd then break end
-                for _, pad in ipairs(pads) do
-                    if getText(pad) == mapname then
-                        pcall(function()
-                            local character = localplayer.Character
-                            if character then
-                                local hrp = character:FindFirstChild("HumanoidRootPart")
-                                if hrp then
-                                    hrp.Position = pad.Pad.Position + Vector3.new(0, 5, 0)
-                                    hrp.Velocity = Vector3.new(0, 0, 0)
-                                    hasTPd = true
-                                    log("map voting: went to " .. mapname .. " (" .. pad.Name .. ")")
-                                end
-                            end
-                        end)
-                    end
-                    if hasTPd then break end
-                end
-            end
+        if hasTPd then
+            return -- already on the pad (or gave up) for these maps
         end
 
-        if not hasTPd and not loggedNoMatch then
-            loggedNoMatch = true
-            log("map voting: didn't go to a pad - none of (" .. tostring(getText(pads[1])) .. ", "
-                .. tostring(getText(pads[2])) .. ", " .. tostring(getText(pads[3]))
-                .. ") is on your list, or there's no character yet")
+        local pad, mapname = findTargetPad()
+        if not pad then
+            if not loggedNoMatch then
+                loggedNoMatch = true
+                log("map voting: none of (" .. tostring(getText(pads[1])) .. ", "
+                    .. tostring(getText(pads[2])) .. ", " .. tostring(getText(pads[3]))
+                    .. ") is on your list")
+            end
+            return
+        end
+
+        local hrp = myRootPart()
+        if not hrp then
+            return -- no character yet; try again next pass (doesn't use up an attempt)
+        end
+
+        voteAttempts = voteAttempts + 1
+        hrp.Position = pad.Pad.Position + Vector3.new(0, 5, 0)
+        hrp.Velocity = Vector3.new(0, 0, 0)
+        log("map voting: went to " .. mapname .. " (" .. pad.Name .. ") - attempt "
+            .. tostring(voteAttempts) .. "/" .. tostring(VOTE_ATTEMPTS))
+
+        task.wait(VOTE_RETRY_WAIT)
+
+        -- on the pad if we're within 12 studs of it
+        local now = myRootPart()
+        if now and (now.Position - pad.Pad.Position).Magnitude < 12 then
+            hasTPd = true
+            log("map voting: on the pad")
+        elseif voteAttempts >= VOTE_ATTEMPTS then
+            hasTPd = true
+            log("map voting: gave up after " .. tostring(VOTE_ATTEMPTS) .. " attempts")
         end
     end
 
-    -- was: while true do ... task.wait(1) end  (now gated by the checkbox)
+    -- gated by the checkbox
     task.spawn(function()
         local lastErr = nil
         while true do
@@ -1395,6 +1425,8 @@ do
                 if not wasEnabled then
                     wasEnabled = true
                     hasTPd = false -- vote again each time it's switched on
+                    voteAttempts = 0
+                    loggedNoMatch = false
                 end
                 if not pads then
                     pads = loadPads()
