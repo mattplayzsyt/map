@@ -10,7 +10,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
 local mouse = LocalPlayer:GetMouse()
-warn("updated 17")
+warn("updated 18")
 warn("!!!!IGNORE THE F2 AT 40 TOKENS THIS IS FOR THE CREATOR!!!!")
 ------------------------------------------------------------------------
 -- SETTINGS (change these)
@@ -868,451 +868,314 @@ task.spawn(function()
 end)
 
 ------------------------------------------------------------------------
--- Auto farm (reworked) - runs only while "auto" is checked, speed = slider
+-- Auto farm - runs only while "auto" is checked, speed = slider
 ------------------------------------------------------------------------
 do
-    warn("THE COLLECTED MAY NOT BE 100% ACCURATE")
+	warn("THE COLLECTED MAY NOT BE 100% ACCURATE")
 
-    -- tuning
-    local HEIGHT_OFFSET = Vector3.new(0, 2, 0)  -- fly to this far above each coin (raise it if you jitter against the floor)
-    local MAP_SCAN_EVERY = 1    -- seconds between map searches
-    local LABEL_REFRESH = 0.5   -- seconds between coin counter lookups
+	local HEIGHT = 2              -- studs above the coin when picking it up
+	local FULL_BAG = 50
+	local RESYNC_DISTANCE = 12    -- if something else moved us this far, drop the current flight
+	-- false: write the position as often as possible (the menu may miss clicks while flying).
+	-- true: one write per frame, so the menu, F2 and role actions stay responsive.
+	local YIELD_IN_FLIGHT = false
 
-    local players = game:GetService("Players")
-    local localplayer = players.LocalPlayer
-    local camera = workspace.CurrentCamera
+	local ZERO = Vector3.new(0, 0, 0)
+	local camera = workspace.CurrentCamera
 
-    local map = nil
-    local map_found_at = 0
-    local seen_valid_coin = false     -- diagnostics: has this round shown a usable coin yet
-    local warned_structure = false
-    local coins = nil                 -- the coin count label
-    local last_coin_addr = nil        -- the coin we just flew to (not picked again straight away)
-    local last_map_scan = 0
-    local last_coins_refresh = 0
-    local last_layout = 0
-    local last_state = nil
+	local function running()
+		return autoEnabled and not shouldStop()
+	end
 
-    local function draw(kind)
-        local new_draw = Drawing.new(kind)
-        new_draw.Transparency = 1
-        new_draw.Visible = false
-        if kind == "Text" then
-            new_draw.Size = 15
-            new_draw.Color = Color3.fromRGB(255, 255, 255)
-            new_draw.Outline = false
-            new_draw.Center = true
-        end
-        return new_draw
-    end
+	---------------- stats UI ----------------
+	local function draw()
+		local d = Drawing.new("Text")
+		d.Transparency = 1
+		d.Visible = false
+		d.Size = 15
+		d.Color = Color3.fromRGB(255, 255, 255)
+		d.Outline = false
+		d.Center = true
+		return d
+	end
 
-    local function is_valid(obj)
-        return obj and obj.Parent ~= nil
-    end
+	local status, time_label, rate_label, collected_label = draw(), draw(), draw(), draw()
+	local labels = { status, time_label, rate_label, collected_label }
 
-    -- a coin counts as gone once it is destroyed or has lost its touch parts
-    local function coin_gone(coin)
-        return (not is_valid(coin))
-            or (not coin:FindFirstChild("TouchInterest"))
-            or (not coin:FindFirstChild("CoinVisual"))
-    end
+	local start_time, total_coins, last_count = tick(), 0, 0
+	local last_read, last_label_update, last_layout = 0, 0, 0
 
-    -- the farm keeps going only while "auto" is ticked and the script is open
-    local function running()
-        return autoEnabled and uiRunning
-    end
+	local function coin_count()
+		local label = findCoinsLabel()
+		if not label then
+			return nil
+		end
+		local t = safe(function() return label.Text end, nil)
+		if not t then
+			return nil
+		end
+		return tonumber((string.gsub(tostring(t), ",", "")))
+	end
 
-    -- logs only when the farm changes what it is doing
-    local function set_state(s)
-        if s ~= last_state then
-            last_state = s
-            log("auto farm: " .. s)
-        end
-    end
+	local function pad2(n)
+		if n < 10 then
+			return "0" .. tostring(n)
+		end
+		return tostring(n)
+	end
 
-    -- the coin counter's text, or nil if the label is missing/stale
-    local function coin_text()
-        if not coins then
-            return nil
-        end
-        local ok, t = pcall(function() return coins.Text end)
-        if ok and type(t) == "string" then
-            return t
-        end
-        return nil
-    end
+	local function format_time(seconds)
+		local h = seconds / 3600
+		local m = (seconds % 3600) / 60
+		local s = seconds % 60
+		return pad2(h - h % 1) .. ":" .. pad2(m - m % 1) .. ":" .. pad2(s - s % 1)
+	end
 
-    local status = draw("Text")
-    local time_label = draw("Text")
-    local rate_label = draw("Text")
-    local collected_label = draw("Text")
+	local function update_stats()
+		local now = tick()
+		if now - last_read < 0.1 then
+			return
+		end
+		last_read = now
 
-    -- [[ STATS ]] --
-    local start_time = tick()
-    local total_coins = 0
-    local last_count = 0
-    local last_label_update = 0
+		-- only count increases; a drop means the bag reset for a new round
+		local current = coin_count() or 0
+		local picked_up = current > last_count
+		if picked_up then
+			total_coins = total_coins + (current - last_count)
+		end
+		last_count = current
 
-    local function pad2(n)
-        if n < 10 then
-            return "0" .. tostring(n)
-        end
-        return tostring(n)
-    end
+		if not picked_up and now - last_label_update < 0.25 then
+			return
+		end
+		last_label_update = now
 
-    local function format_time(seconds)
-        local h = seconds / 3600
-        h = h - h % 1
-        local m = (seconds % 3600) / 60
-        m = m - m % 1
-        local s = seconds % 60
-        s = s - s % 1
-        return pad2(h) .. ":" .. pad2(m) .. ":" .. pad2(s)
-    end
+		local elapsed = now - start_time
+		local rate = 0
+		if elapsed > 0 then
+			rate = total_coins / elapsed * 3600
+		end
 
-    local last_stats_read = 0
+		time_label.Text = "Time: " .. format_time(elapsed)
+		rate_label.Text = "Rate: " .. tostring(rate - rate % 1) .. " / hour"
+		collected_label.Text = "Collected: " .. tostring(total_coins)
+	end
 
-    local function update_stats()
-        local now = tick()
-        if now - last_stats_read < 0.1 then
-            return -- reading the label every frame costs time during flight
-        end
-        last_stats_read = now
-        local elapsed = now - start_time
+	local function show_stats()
+		local now = tick()
+		if now - last_layout > 0.5 then
+			last_layout = now
+			local size = camera.ViewportSize
+			for i, label in ipairs(labels) do
+				label.Position = Vector2.new(size.X / 2, size.Y * 0.2 + (i - 1) * 20)
+			end
+		end
+		for _, label in ipairs(labels) do
+			label.Visible = true
+		end
+		update_stats()
+	end
 
-        local current = 0
-        local t = coin_text()
-        if t then
-            current = tonumber(t) or 0
-        end
+	---------------- coins ----------------
+	local function findContainer()
+		for _, model in ipairs(workspace:GetChildren()) do
+			if model.Name ~= "Lobby" and model.Name ~= "RegularLobby" and model:FindFirstChild("Spawns") then
+				local container = model:FindFirstChild("CoinContainer")
+				if container then
+					return container
+				end
+			end
+		end
+		return nil
+	end
 
-        -- only count increases; a drop means the bag reset for a new round
-        local picked_up = false
-        if current > last_count then
-            total_coins = total_coins + (current - last_count)
-            picked_up = true
-        end
-        last_count = current
+	local function isCoin(coin)
+		return coin.Parent ~= nil
+			and coin:FindFirstChild("TouchInterest") ~= nil
+			and coin:FindFirstChild("CoinVisual") ~= nil
+	end
 
-        -- labels refresh instantly on a pickup, otherwise every 0.25 seconds
-        if not picked_up and now - last_label_update < 0.25 then
-            return
-        end
-        last_label_update = now
+	-- closest coin, skipping the one just visited unless it is the only one left
+	local function nearestCoin(container, from, last)
+		local best, bestDist, spare = nil, nil, nil
+		for _, coin in ipairs(container:GetChildren()) do
+			if isCoin(coin) then
+				if coin.Address == last then
+					spare = coin
+				else
+					local dist = (coin.Position - from).Magnitude
+					if not bestDist or dist < bestDist then
+						best, bestDist = coin, dist
+					end
+				end
+			end
+		end
+		return best or spare
+	end
 
-        local hourly_rate = 0
-        if elapsed > 0 then
-            hourly_rate = (total_coins / elapsed) * 3600
-        end
-        hourly_rate = hourly_rate - hourly_rate % 1
+	---------------- noclip (only while farming) ----------------
+	local solidParts = {}
+	local noclipCharacter = nil
 
-        time_label.Text = "Time: " .. format_time(elapsed)
-        rate_label.Text = "Rate: " .. tostring(hourly_rate) .. " / hour"
-        collected_label.Text = "Collected: " .. tostring(total_coins)
-    end
+	local function noclipOn(character)
+		if noclipCharacter == character then
+			return
+		end
+		noclipCharacter = character
+		solidParts = {}
+		for _, part in ipairs(character:GetDescendants()) do
+			if part:IsA("BasePart") and part.CanCollide then
+				solidParts[#solidParts + 1] = part
+			end
+		end
+	end
 
-    local function update_layout()
-        local size = camera.ViewportSize
-        local base_y = size.Y * 0.2
-        status.Position = Vector2.new(size.X / 2, base_y)
-        time_label.Position = Vector2.new(size.X / 2, base_y + 20)
-        rate_label.Position = Vector2.new(size.X / 2, base_y + 40)
-        collected_label.Position = Vector2.new(size.X / 2, base_y + 60)
-    end
+	local function noclipOff()
+		for _, part in ipairs(solidParts) do
+			pcall(function() part.CanCollide = true end)
+		end
+		solidParts = {}
+		noclipCharacter = nil
+	end
 
-    -- the current round's map (nil in the lobby), searched for now and then
-    local function refresh_map()
-        local now = tick()
-        if now - last_map_scan < MAP_SCAN_EVERY then
-            return
-        end
-        last_map_scan = now
+	RunService.Stepped:Connect(function()
+		if shouldStop() then
+			return
+		end
+		for _, part in ipairs(solidParts) do
+			pcall(function() part.CanCollide = false end)
+		end
+	end)
 
-        local found = nil
-        for _, v in ipairs(workspace:GetChildren()) do
-            if v.Name ~= "Lobby" and v.Name ~= "RegularLobby"
-                and v:FindFirstChild("Spawns") and v:FindFirstChild("CoinContainer") then
-                found = v
-            end
-        end
+	---------------- movement ----------------
+	-- straight glide from start to coin, timed by distance / speed
+	local function flyTo(root, coin)
+		local start = root.Position
+		local goal = coin.Position + Vector3.new(0, HEIGHT, 0)
+		local path = goal - start
+		local duration = path.Magnitude / autoSpeed
+		local startTime = tick()
+		local nextCheck = startTime
+		local lastPos = start
 
-        if not found then
-            map = nil
-            return
-        end
-        if (not map) or found.Address ~= map.Address then
-            map = found
-            map_found_at = now
-            seen_valid_coin = false
-            warned_structure = false
-            last_coin_addr = nil
-            log("auto farm: round found")
-        end
-    end
+		while running() do
+			local now = tick()
 
-    -- looked up again every LABEL_REFRESH seconds, because the GUI is rebuilt between rounds
-    -- (uses the same lookup as the role actions and the F2 checkbox)
-    local function refresh_coins()
-        -- the label we already have is still in the game: nothing to look up
-        if coins and coins.Parent then
-            return
-        end
+			if now >= nextCheck then
+				nextCheck = now + 0.1
+				if not root.Parent then
+					return false
+				end
+				if not isCoin(coin) then
+					return true -- collected or round over
+				end
+				if (root.Position - lastPos).Magnitude > RESYNC_DISTANCE then
+					return true -- teleported or respawned: re-plan from here
+				end
+				for _, part in ipairs(root.Parent:GetChildren()) do
+					if part:IsA("BasePart") then
+						part.CanCollide = false
+					end
+				end
+				update_stats()
+			end
 
-        local now = tick()
-        if now - last_coins_refresh < LABEL_REFRESH then
-            return
-        end
-        last_coins_refresh = now
+			local alpha = 1
+			if duration > 0 then
+				alpha = (now - startTime) / duration
+			end
+			if alpha >= 1 then
+				root.Position = goal
+				root.Velocity = ZERO
+				task.wait() -- one frame so the pickup registers
+				return true
+			end
 
-        coins = findCoinsLabel()
-    end
+			lastPos = start + path * alpha
+			root.Position = lastPos
+			root.Velocity = ZERO
+			if YIELD_IN_FLIGHT then
+				task.wait()
+			end
+		end
+		return false
+	end
 
-    -- the closest coin that is still there; the coin we just flew to only counts if nothing else is left
-    local function get_closest_coin(hrp)
-        local container = map:FindFirstChild("CoinContainer")
-        if not container then
-            return nil
-        end
+	---------------- main loop ----------------
+	task.spawn(function()
+		local lastCoin = nil
+		local lastError = nil
+		local wasEnabled = false
 
-        local now = tick()
-        local best = nil
-        local best_dist = 1000000000
-        local fallback = nil
-        local children = container:GetChildren()
-        for _, coin in ipairs(children) do
-            if not coin_gone(coin) then
-                seen_valid_coin = true
-                if last_coin_addr and coin.Address == last_coin_addr then
-                    fallback = coin
-                else
-                    local d = (coin.Position - hrp.Position).Magnitude
-                    if d < best_dist then
-                        best = coin
-                        best_dist = d
-                    end
-                end
-            end
-        end
+		-- one pass; true when it just flew to a coin
+		local function step()
+			show_stats()
 
-        -- diagnostics: items exist but none look like coins to this script
-        if #children > 0 and not seen_valid_coin and not warned_structure and now - map_found_at > 3 then
-            warned_structure = true
-            local first = children[1]
-            local names = ""
-            for _, c in ipairs(first:GetChildren()) do
-                names = names .. c.Name .. " "
-            end
-            log("auto farm: " .. tostring(#children) .. " items in CoinContainer but none have TouchInterest + CoinVisual. First: "
-                .. first.Name .. " [" .. first.ClassName .. "] children: " .. names)
-        end
+			local container = findContainer()
+			if not container then
+				status.Text = "Auto Farm Status: IDLE"
+				return false
+			end
+			local character = LocalPlayer.Character
+			local root = character and character:FindFirstChild("HumanoidRootPart")
+			if not root then
+				status.Text = "Auto Farm Status: Can't find Character"
+				return false
+			end
+			local count = coin_count()
+			if not count then
+				status.Text = "Auto Farm Status: Can't find coin counter"
+				return false
+			end
+			if count >= FULL_BAG then
+				status.Text = "Auto Farm Status: Coin Full"
+				return false
+			end
+			local coin = nearestCoin(container, root.Position, lastCoin)
+			if not coin then
+				status.Text = "Auto Farm Status: Looking for coins"
+				return false
+			end
 
-        return best or fallback
-    end
+			status.Text = "Auto Farming Status: Currently " .. tostring(count) .. " Coins"
+			lastCoin = coin.Address
+			noclipOn(character)
+			return flyTo(root, coin)
+		end
 
-    -- smooth flight to the coin; true on arrival, false if it was interrupted
-    local ZERO = Vector3.new(0, 0, 0)
-    local GONE_CHECK_EVERY = 0.1   -- seconds between "is the coin still there" checks (they're slow)
-    local RESYNC_EVERY = 0.25      -- seconds between re-reading our real position
-    local RESYNC_DISTANCE = 12     -- if the game moved us this far from where we think we are, adopt it
+		while not shouldStop() do
+			if autoEnabled then
+				if not wasEnabled then
+					wasEnabled = true
+					start_time, total_coins, last_count = tick(), 0, 0
+					last_label_update, lastCoin = 0, nil
+				end
 
-    -- Constant-speed chase. The hot loop only does what it must: one position write and one velocity
-    -- write per frame. The coin's position is read once (coins don't move), our own position is tracked
-    -- locally instead of re-read every frame, and the slow checks (FindFirstChild / Parent) run a few
-    -- times a second. Fewer memory reads per frame = even frame times = no stutter.
-    -- true on arrival (or when the coin was taken on the way, so the next coin starts with no gap),
-    -- false if the farm was switched off or the character is gone
-    -- moves the whole character with PivotTo (smoother than writing only the root part's Position).
-    -- pivot_ok is tested once: if PivotTo doesn't actually move us, it falls back to writing .Position
-    local pivot_ok = nil
-    local function move_to(hrp, p, rot)
-        if pivot_ok ~= false then
-            hrp:PivotTo(CFrame.new(p.X, p.Y, p.Z, rot[1], rot[2], rot[3], rot[4], rot[5], rot[6], rot[7], rot[8], rot[9]))
-        else
-            hrp.Position = p
-        end
-        hrp.Velocity = ZERO
-        hrp.AssemblyLinearVelocity = ZERO -- cancel gravity/momentum so the character doesn't sag between writes
-    end
+				local ok, flew = pcall(step)
+				if not ok and flew ~= lastError then
+					lastError = flew
+					log("auto farm error:", flew)
+				end
+				if not ok or not flew then
+					noclipOff()
+					task.wait(0.2)
+				end
+			else
+				wasEnabled = false
+				noclipOff()
+				for _, label in ipairs(labels) do
+					label.Visible = false
+				end
+				task.wait(0.25)
+			end
+		end
 
-    local function fly_to(hrp, coin, offset)
-        local target = coin.Position + offset
-        local pos = hrp.Position
-        local _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = hrp:GetPivot():GetComponents()
-        local rot = { r00, r01, r02, r10, r11, r12, r20, r21, r22 } -- keep facing the same way
-        local last = tick()
-        local next_gone_check = last + GONE_CHECK_EVERY
-        local next_resync = last + RESYNC_EVERY
-
-        while true do
-            if not running() then
-                return false
-            end
-
-            local now = tick()
-
-            if now >= next_gone_check then
-                next_gone_check = now + GONE_CHECK_EVERY
-                if not is_valid(hrp) then
-                    return false
-                end
-                if coin_gone(coin) or (not is_valid(map)) then
-                    return true -- picked up (or round ended): move straight on
-                end
-            end
-
-            if now >= next_resync then
-                next_resync = now + RESYNC_EVERY
-                local real = hrp.Position
-                if pivot_ok == nil then
-                    -- first check: did PivotTo really move us to where we wrote?
-                    pivot_ok = (real - pos).Magnitude < 2
-                    if not pivot_ok then
-                        log("auto farm: PivotTo didn't move us - using Position writes")
-                    end
-                elseif (real - pos).Magnitude > RESYNC_DISTANCE then
-                    pos = real -- the game moved us (respawn / teleport): don't fight it
-                end
-            end
-
-            local dt = now - last
-            last = now
-            if dt > 0.1 then
-                dt = 0.1 -- a hitch shouldn't turn into a big jump
-            end
-
-            local delta = target - pos
-            local dist = delta.Magnitude
-            local step = autoSpeed * dt
-
-            if dist <= step then
-                move_to(hrp, target, rot)
-                return true
-            end
-
-            pos = pos + delta * (step / dist)
-            move_to(hrp, pos, rot)
-
-            update_stats()
-            task.wait()
-        end
-    end
-
-    -- one pass; returns true when it just flew to a coin (so the next one starts with no gap)
-    local function farm_step()
-        local now = tick()
-        status.Visible = true
-        time_label.Visible = true
-        rate_label.Visible = true
-        collected_label.Visible = true
-        if now - last_layout > 0.5 then
-            last_layout = now
-            update_layout()
-        end
-
-        refresh_map()
-        refresh_coins()
-        update_stats()
-
-        local character = localplayer.Character
-        if not character then
-            set_state("no character")
-            status.Text = "Auto Farm Status: Can't find Character"
-            return false
-        end
-        local hrp = character:FindFirstChild("HumanoidRootPart")
-        if not hrp then
-            set_state("no root part")
-            status.Text = "Auto Farm Status: Can't find RootPart"
-            return false
-        end
-
-        local count_text = coin_text()
-
-        if map and is_valid(map) then
-            -- in a round: the coin counter has to be readable
-            if count_text == nil then
-                set_state("can't find the coin counter")
-                status.Text = "Auto Farm Status: Can't find coin counter"
-                return false
-            end
-
-            if count_text ~= "50" then
-                -- room in the bag: farm
-                local coin = get_closest_coin(hrp)
-                if coin then
-                    set_state("farming")
-                    status.Text = "Auto Farming Status: Currently " .. count_text .. " Coins"
-                    local addr = coin.Address
-                    if fly_to(hrp, coin, HEIGHT_OFFSET) then
-                        last_coin_addr = addr
-                        return true
-                    end
-                else
-                    set_state("waiting for coins")
-                    status.Text = "Auto Farm Status: Looking for coins"
-                    task.wait(0.1) -- nothing to grab right now, don't rescan every frame
-                end
-            else
-                set_state("bag full")
-                status.Text = "Auto Farm Status: Coin Full"
-            end
-        else
-            -- lobby: hands off
-            set_state("no round (idle)")
-            status.Text = "Auto Farm Status: IDLE"
-        end
-        return false
-    end
-
-    -- gated by the checkbox, yields, survives errors
-    task.spawn(function()
-        local lastErr = nil
-        local wasEnabled = false
-        while true do
-            if shouldStop() then
-                status:Remove()
-                time_label:Remove()
-                rate_label:Remove()
-                collected_label:Remove()
-                return
-            end
-
-            if autoEnabled then
-                if not wasEnabled then
-                    wasEnabled = true
-                    -- restart the stats each time auto is switched on
-                    start_time = tick()
-                    total_coins = 0
-                    last_count = 0
-                    last_label_update = 0
-                    last_state = nil
-                    last_coin_addr = nil
-                end
-
-                local ok, flew = pcall(farm_step)
-                if not ok then
-                    if flew ~= lastErr then
-                        lastErr = flew
-                        log("auto farm error:", flew)
-                    end
-                    task.wait()
-                elseif not flew then
-                    task.wait()
-                end
-                -- when it just reached a coin, go straight on to the next one with no pause
-            else
-                if wasEnabled then
-                    wasEnabled = false
-                    set_state("switched off")
-                end
-                status.Visible = false
-                time_label.Visible = false
-                rate_label.Visible = false
-                collected_label.Visible = false
-                task.wait(0.25)
-            end
-        end
-    end)
+		noclipOff()
+		for _, label in ipairs(labels) do
+			label:Remove()
+		end
+	end)
 end
 
 ------------------------------------------------------------------------
@@ -1333,7 +1196,7 @@ do
         "House 2",
         "Bank 2",
         "Mansion 2",
-		"Ski Village",
+        "Ski Village",
         "Ice Castle",
         "Workplace",
         "Toy Store",
