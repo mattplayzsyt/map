@@ -874,7 +874,7 @@ do
     warn("THE COLLECTED MAY NOT BE 100% ACCURATE")
 
     -- tuning
-    local HEIGHT_OFFSET = Vector3.new(0, 3, 0)  -- fly to this far above each coin (raise it if you jitter against the floor)
+    local HEIGHT_OFFSET = Vector3.new(0, 2, 0)  -- fly to this far above each coin (raise it if you jitter against the floor)
     local MAP_SCAN_EVERY = 1    -- seconds between map searches
     local LABEL_REFRESH = 0.5   -- seconds between coin counter lookups
 
