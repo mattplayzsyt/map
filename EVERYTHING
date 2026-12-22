@@ -10,7 +10,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
 local mouse = LocalPlayer:GetMouse()
-warn("updated 18")
+warn("updated 19")
 warn("!!!!IGNORE THE F2 AT 40 TOKENS THIS IS FOR THE CREATOR!!!!")
 ------------------------------------------------------------------------
 -- SETTINGS (change these)
@@ -96,56 +96,34 @@ end
 ------------------------------------------------------------------------
 -- Coin count
 ------------------------------------------------------------------------
-local coinsLabel = nil
-
--- the ScreenGui that holds Game.CoinBags: named "MainGUI" or (currently) blank
-local cachedMainGui = nil
-
-local function findMainGui()
-	-- reuse the last one while it still exists (the GUI is only rebuilt between rounds)
-	if cachedMainGui and cachedMainGui.Parent then
-		return cachedMainGui
-	end
-	cachedMainGui = nil
-
+-- searched fresh every time, so a GUI left over from an old round is never reused
+local function findCoinsLabel()
 	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
 	if not playerGui then
 		return nil
 	end
-	local named = playerGui:FindFirstChild("MainGUI")
-	if named then
-		cachedMainGui = named
-		return named
-	end
-	for _, child in ipairs(playerGui:GetChildren()) do
-		if child.Name == "" and child:FindFirstChild("Game") then
-			cachedMainGui = child
-			return child
+	for _, gui in ipairs(playerGui:GetChildren()) do
+		if gui.Name == "MainGUI" or gui.Name == "" then
+			local node = gui
+			for _, name in ipairs(COINS_PATH) do
+				node = node:FindFirstChild(name)
+				if not node then
+					break
+				end
+			end
+			if node then
+				return node
+			end
 		end
 	end
 	return nil
 end
 
-local function findCoinsLabel()
-	local node = findMainGui()
-	for _, name in ipairs(COINS_PATH) do
-		if not node then
-			return nil
-		end
-		node = node:FindFirstChild(name)
-	end
-	return node
-end
-
+-- returns the coin count, or nil if it can't be read
 local function readCoins()
-	if not coinsLabel or not coinsLabel.Parent then
-		coinsLabel = findCoinsLabel()
-	end
-	if not coinsLabel then
-		return nil
-	end
-	local cleaned = string.gsub(tostring(coinsLabel.Text), ",", "")
-	return tonumber(string.match(cleaned, "%d+%.?%d*"))
+	return safe(function()
+		return tonumber(findCoinsLabel().Text)
+	end, nil)
 end
 
 -- true while the script is enabled AND the count is still at/above the trigger (or unreadable)
@@ -161,7 +139,7 @@ end
 ------------------------------------------------------------------------
 -- Tools / role
 ------------------------------------------------------------------------
--- finds a Tool child with this exact (case-insensitive) name
+-- finds a Tool child with this exact name ("Knife" or "Gun")
 local function findTool(container, toolName)
 	if not container then
 		return nil
@@ -169,7 +147,7 @@ local function findTool(container, toolName)
 	local children = safe(function() return container:GetChildren() end, {})
 	for _, child in ipairs(children) do
 		local isTool = safe(function() return child:IsA("Tool") end, false)
-		if isTool and string.lower(child.Name) == toolName then
+		if isTool and child.Name == toolName then
 			return child
 		end
 	end
@@ -182,9 +160,9 @@ local function hasTool(plr, toolName)
 end
 
 local function getMyRole()
-	if hasTool(LocalPlayer, "knife") then
+	if hasTool(LocalPlayer, "Knife") then
 		return "murderer"
-	elseif hasTool(LocalPlayer, "gun") then
+	elseif hasTool(LocalPlayer, "Gun") then
 		return "sheriff"
 	end
 	return "innocent"
@@ -347,7 +325,7 @@ end
 
 local function runMurderer()
 	log("MURDERER: stabbing players one at a time")
-	equip("knife", KNIFE_KEY)
+	equip("Knife", KNIFE_KEY)
 
 	local started = tick()
 	local attempts = {}
@@ -411,7 +389,7 @@ local function findMurderer()
 		for _, plr in ipairs(Players:GetPlayers()) do
 			if plr ~= LocalPlayer then
 				log("checking " .. plr.Name .. " for a Knife...")
-				if hasTool(plr, "knife") then
+				if hasTool(plr, "Knife") then
 					log("found murderer: " .. plr.Name)
 					return plr
 				end
@@ -431,7 +409,7 @@ local function runSheriff()
 		return
 	end
 
-	equip("gun", GUN_KEY)
+	equip("Gun", GUN_KEY)
 
 	local started = tick()
 	while tick() - started < MAX_RUN_SECONDS do
@@ -473,7 +451,7 @@ local function runSheriff()
 
 		-- 3) shoot
 		if onScreen then
-			mousemoveabs(math.floor(pos.X), math.floor(pos.Y))
+			mousemoveabs(pos.X - pos.X % 1, pos.Y - pos.Y % 1)
 			task.wait(0.05)
 			clickMouse()
 			log("shot at " .. murderer.Name)
@@ -488,7 +466,7 @@ end
 
 local function runForRole()
 	local role = getMyRole()
-	log("trigger reached - role: " .. string.upper(role))
+	log("trigger reached - role:", role)
 	if role == "murderer" and roles.murderer then
 		runMurderer()
 	elseif role == "sheriff" and roles.sheriff then
@@ -827,7 +805,7 @@ RunService.Heartbeat:Connect(function()
 end)
 
 ------------------------------------------------------------------------
--- F2 at 40 coins (Auto section checkbox): presses F2 once each time the bag reads exactly 40
+-- F2 at 40 coins (Auto section checkbox): presses F2 once each time the bag reaches 40
 ------------------------------------------------------------------------
 task.spawn(function()
 	local F2_AT_COINS = 40
@@ -840,24 +818,14 @@ task.spawn(function()
 		end
 
 		if f2At40 then
-			-- looked up fresh each time: the GUI is rebuilt between rounds
-			local label = findCoinsLabel()
-			local labelText = nil
-			if label then
-				labelText = safe(function() return label.Text end, nil)
-			end
-			local count = nil
-			if labelText then
-				count = tonumber((string.gsub(tostring(labelText), ",", "")))
-			end
-
-			if count == F2_AT_COINS then
+			local count = readCoins()
+			if count and count >= F2_AT_COINS then
 				if armed and isrbxactive() and pressKey(F2_KEY) then
 					armed = false
-					log("F2 pressed at " .. tostring(F2_AT_COINS) .. " coins")
+					log("F2 pressed at", count, "coins")
 				end
-			elseif count ~= nil then
-				armed = true -- the bag moved off 40 (new round or more coins): ready again
+			elseif count then
+				armed = true -- the bag dropped below 40 (new round): ready again
 			end
 		else
 			armed = true
@@ -905,18 +873,6 @@ do
 	local start_time, total_coins, last_count = tick(), 0, 0
 	local last_read, last_label_update, last_layout = 0, 0, 0
 
-	local function coin_count()
-		local label = findCoinsLabel()
-		if not label then
-			return nil
-		end
-		local t = safe(function() return label.Text end, nil)
-		if not t then
-			return nil
-		end
-		return tonumber((string.gsub(tostring(t), ",", "")))
-	end
-
 	local function pad2(n)
 		if n < 10 then
 			return "0" .. tostring(n)
@@ -938,8 +894,12 @@ do
 		end
 		last_read = now
 
-		-- only count increases; a drop means the bag reset for a new round
-		local current = coin_count() or 0
+		-- only count increases; a drop means the bag reset for a new round.
+		-- a failed read is skipped, so the same coins aren't counted twice
+		local current = readCoins()
+		if not current then
+			return
+		end
 		local picked_up = current > last_count
 		if picked_up then
 			total_coins = total_coins + (current - last_count)
@@ -1067,10 +1027,13 @@ do
 				if not root.Parent then
 					return false
 				end
+				local drift = (root.Position - lastPos).Magnitude
 				if not isCoin(coin) then
+					log("coin gone after", now - startTime, "of", duration, "s, drift", drift)
 					return true -- collected or round over
 				end
-				if (root.Position - lastPos).Magnitude > RESYNC_DISTANCE then
+				if drift > RESYNC_DISTANCE then
+					log("pulled back", drift, "studs")
 					return true -- teleported or respawned: re-plan from here
 				end
 				for _, part in ipairs(root.Parent:GetChildren()) do
@@ -1086,6 +1049,7 @@ do
 				alpha = (now - startTime) / duration
 			end
 			if alpha >= 1 then
+				log("arrived:", path.Magnitude, "studs in", now - startTime, "s")
 				root.Position = goal
 				root.Velocity = ZERO
 				task.wait() -- one frame so the pickup registers
@@ -1123,7 +1087,7 @@ do
 				status.Text = "Auto Farm Status: Can't find Character"
 				return false
 			end
-			local count = coin_count()
+			local count = readCoins()
 			if not count then
 				status.Text = "Auto Farm Status: Can't find coin counter"
 				return false
@@ -1409,7 +1373,6 @@ task.spawn(function()
 
 		if not ok then
 			log("ERROR:", err)
-			coinsLabel = nil
 		end
 
 		task.wait(POLL_INTERVAL)
